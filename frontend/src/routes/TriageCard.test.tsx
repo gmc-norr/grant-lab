@@ -116,7 +116,12 @@ describe("gate 1 — what a card shows", () => {
       <TriageCard
         call={call({
           programme: "Utmaningsdriven innovation",
-          deadline: "2027-03-01T12:00:00Z",
+          // 2099, like the other open cards in this file: the card prints
+          // "days-left" only while this instant is still ahead. It was
+          // 2027-03-01, which would have dropped that field, and failed this
+          // test, from that day on (found by running the suite on a shifted
+          // clock, review 2026-11-23).
+          deadline: "2099-01-01T00:00:00Z",
           deadline_local_date: localDateIn(12),
           budget_min: 100_000,
           budget_max: 250_000,
