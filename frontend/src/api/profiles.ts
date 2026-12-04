@@ -196,3 +196,39 @@ export function useSetProfileVisibility(id: number) {
     },
   });
 }
+
+export type ProfileFunder = components["schemas"]["FunderOut"];
+
+export function useProfileFunders(id: number) {
+  return useQuery({
+    queryKey: ["profile-funders", id],
+    queryFn: async () =>
+      unwrap(
+        await api.GET("/api/profiles/{profile_id}/funders", { params: { path: { profile_id: id } } }),
+      ),
+    retry: false,
+  });
+}
+
+// ONE funder per request, never the whole list: a whole list built from this
+// tab's cache would undo a switch made in another tab (plan review 2026-12-04).
+export function useSetProfileFunder(id: number) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async ({ slug, included }: { slug: string; included: boolean }) =>
+      unwrap(
+        await api.PUT("/api/profiles/{profile_id}/funders/{slug}", {
+          params: { path: { profile_id: id, slug } },
+          body: { included },
+        }),
+      ),
+    onSuccess: (data) => {
+      qc.setQueryData(["profile-funders", id], data);
+      // What a switch changes for this profile: its feed and scoring banner
+      // (GET /api/calls) and its rail counts. Prefix match on the counts key,
+      // which is ["decision-counts", id, filters] (api/decisions.ts).
+      qc.invalidateQueries({ queryKey: ["calls"] });
+      qc.invalidateQueries({ queryKey: ["decision-counts", id] });
+    },
+  });
+}
