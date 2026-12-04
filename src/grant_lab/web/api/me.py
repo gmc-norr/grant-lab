@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import logging
+import re
+from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
@@ -11,6 +13,7 @@ from grant_lab.auth.dependencies import get_current_user
 from grant_lab.auth.passwords import WeakPassword, hash_password, verify_password
 from grant_lab.db.models import Profile, Subscription, User
 from grant_lab.email.factory import digest_email_enabled
+from grant_lab.keys.store import delete_key, key_summary, save_key
 from grant_lab.web.dashboard import set_default_profile
 from grant_lab.web.profile_access import readable_profile_ids
 
@@ -81,6 +84,15 @@ class AccountProfileOut(BaseModel):
     subscribed: bool
 
 
+class ApiKeyOut(BaseModel):
+    """What anyone may ever see of a saved key: its last four characters."""
+
+    last4: str
+    status: str
+    checked_at: datetime
+    updated_at: datetime
+
+
 class AccountSettingsOut(BaseModel):
     name: str | None
     email: str
@@ -96,6 +108,8 @@ class AccountSettingsOut(BaseModel):
             "saved but nothing is sent yet."
         )
     )
+    api_key: ApiKeyOut | None = None
+    api_key_storage_enabled: bool = False
 
 
 @router.get("/me/settings", response_model=AccountSettingsOut)
@@ -126,6 +140,7 @@ def get_settings(request: Request, user: User = Depends(get_current_user)):  # n
             AccountProfileOut(id=p.id, name=p.name, subscribed=(p.id in subscribed_ids))
             for p in profiles
         ]
+        key = key_summary(session, user_id=user.id)
     return AccountSettingsOut(
         name=user.name,
         email=user.email,
@@ -135,6 +150,8 @@ def get_settings(request: Request, user: User = Depends(get_current_user)):  # n
         has_password=user.password_hash is not None,
         profiles=profile_out,
         digest_email_enabled=digest_email_enabled(request.app.state.settings),
+        api_key=None if key is None else ApiKeyOut(**vars(key)),
+        api_key_storage_enabled=request.app.state.key_master is not None,
     )
 
 
@@ -318,3 +335,83 @@ def update_subscriptions(
             session.add(Subscription(user_id=user.id, profile_id=pid))
         session.commit()
     return SubscriptionsOut(subscribed=sorted(valid_ids))
+
+
+# Attempt-limit key prefix for PUT /me/api-key, on the same per-user limiter as
+# POST /me/password (5 per 15 minutes). Each save makes one outbound call to
+# Anthropic, so this also bounds how hard a session can make us call out.
+_API_KEY_LIMIT_PREFIX = "me-api-key:"
+
+# Shape only. The real test is Anthropic's answer. The cap of 300 keeps a huge
+# paste from reaching the network.
+_KEY_SHAPE = re.compile(r"sk-ant-[A-Za-z0-9_\-]{20,300}")
+
+
+class ApiKeyIn(BaseModel):
+    # No length or pattern constraint here: the handler checks the shape and
+    # answers in words, without the input. (The shared 422 handler drops the
+    # input too, for the bodies that fail before the handler runs.)
+    api_key: str
+
+
+class ApiKeyDeleteOut(BaseModel):
+    deleted: bool
+
+
+@router.put("/me/api-key", response_model=ApiKeyOut)
+def save_api_key(
+    request: Request,
+    body: ApiKeyIn,
+    user: User = Depends(get_current_user),  # noqa: B008
+):
+    master = request.app.state.key_master
+    if master is None:
+        raise HTTPException(status_code=400, detail="Key storage is not set up on this server.")
+    key = body.api_key.strip()
+    if not _KEY_SHAPE.fullmatch(key):
+        raise HTTPException(
+            status_code=400,
+            detail="That doesn't look like an Anthropic API key. It should start with sk-ant-.",
+        )
+    if not request.app.state.email_limiter.allow(f"{_API_KEY_LIMIT_PREFIX}{user.id}"):
+        raise HTTPException(status_code=429, detail="Too many attempts. Try again in 15 minutes.")
+    outcome = request.app.state.key_checker(key)
+    if outcome == "rejected":
+        raise HTTPException(status_code=400, detail="Anthropic did not accept this key.")
+    if outcome == "unavailable":
+        raise HTTPException(
+            status_code=400,
+            detail="Couldn't reach Anthropic to check the key. Nothing was saved. Try again.",
+        )
+    with request.app.state.session_factory() as session:
+        # Locked, and the session re-checked UNDER the lock, as in
+        # change_password: the check above is a slow network call, and a logout
+        # or an admin reset may have committed while it ran.
+        db_user = lock_user(session, User.id == user.id)
+        if db_user is None:
+            raise HTTPException(status_code=401, detail="user not found")
+        if db_user.status != "active" or db_user.session_epoch != user.session_epoch:
+            raise HTTPException(status_code=401, detail="session revoked")
+        save_key(
+            session,
+            user_id=user.id,
+            plaintext=key,
+            status=outcome,
+            master=master,
+            now=datetime.now(UTC),
+        )
+        # Read the reply inside the same transaction, so a delete or replace
+        # from another tab cannot change or remove the row in between.
+        summary = key_summary(session, user_id=user.id)
+        session.commit()
+    if summary is None:  # pragma: no cover - the row was written above, under the lock
+        raise HTTPException(status_code=500, detail="key not saved")
+    return ApiKeyOut(**vars(summary))
+
+
+@router.delete("/me/api-key", response_model=ApiKeyDeleteOut)
+def delete_api_key(request: Request, user: User = Depends(get_current_user)):  # noqa: B008
+    with request.app.state.session_factory() as session:
+        deleted = delete_key(session, user_id=user.id)
+        session.commit()
+    return ApiKeyDeleteOut(deleted=deleted)

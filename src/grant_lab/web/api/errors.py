@@ -47,11 +47,9 @@ def json_safe_detail(value: object) -> object:
     degrades the 422 it was about to send into a 500 (`RuntimeError: Caught
     handled exception, but response already started`).
 
-    The one error body that can carry arbitrary client floats is the
-    `RequestValidationError` detail, because it echoes the rejected `input`.
-    A body field that refuses NaN echoes it back in the 422 detail, which is
-    exactly that case. `jsonable_encoder` does not help: a float is already
-    JSON-able as far as it is concerned.
+    The 422 handler no longer echoes the rejected `input` (per-user keys plan,
+    2026-12-04), but a validator's `ctx` can still carry a float, so this
+    stays as the guard.
     """
     if isinstance(value, float) and not math.isfinite(value):
         return repr(value)  # 'nan' | 'inf' | '-inf'

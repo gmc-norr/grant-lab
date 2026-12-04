@@ -218,3 +218,30 @@ def test_api_inactive_account_is_envelope(
     r = c.get("/api/me")
     assert r.status_code == 403
     assert r.json()["error"]["code"] == "account_inactive"
+
+
+def test_api_validation_error_never_echoes_the_input(
+    monkeypatch, pg_url, pg_session_factory, make_app, test_client_factory
+):
+    # The shared 422 handler drops pydantic's `input`: a rejected body can hold
+    # a secret (an API key, a password), and the reply must not carry it back.
+    for k, v in {
+        "DATABASE_URL": pg_url,
+        "SESSION_SECRET": "test-secret-at-least-16-chars",
+        "ALLOWED_EMAIL_DOMAINS": "umu.se",
+        "APP_BASE_URL": "http://testserver",
+    }.items():
+        monkeypatch.setenv(k, v)
+    app = make_app()
+    c, _uid, _pid = _login(app, pg_session_factory, test_client_factory)
+    secret = "do-not-echo-" + "Q" * 30
+    r = c.post(
+        "/api/me/default-profile",
+        headers={"origin": "http://testserver"},
+        json={"profile_id": secret},
+    )
+    assert r.status_code == 422
+    assert r.json()["error"]["code"] == "validation_error"
+    assert r.json()["error"]["detail"]  # still says what was wrong
+    assert secret not in r.text
+    assert all("input" not in item for item in r.json()["error"]["detail"])

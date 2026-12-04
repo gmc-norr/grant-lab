@@ -28,6 +28,8 @@ from grant_lab.config import Settings
 from grant_lab.db.session import make_engine, make_session_factory
 from grant_lab.embeddings.client import OllamaEmbedClient
 from grant_lab.errors import BUSY_ERROR_MESSAGE, is_lock_timeout
+from grant_lab.keys.check import check_key
+from grant_lab.keys.envelope import build_master_key
 from grant_lab.logging import configure_logging
 from grant_lab.web.api import build_api_router
 from grant_lab.web.api.errors import api_error, api_request, code_for, json_safe_detail
@@ -525,7 +527,11 @@ def create_app() -> FastAPI:
         # with allow_nan=False, so a NaN there raised INSIDE this handler — which
         # is exactly the 500 the line above exists to prevent. See its docstring
         # for the measurement.
-        detail = json_safe_detail(jsonable_encoder(exc.errors()))
+        # Never echo the rejected input (per-user keys plan, 2026-12-04): pydantic
+        # puts it in every error, and a body can hold a secret, such as an API key
+        # or a password. `loc`, `msg` and `type` still say what was wrong.
+        errors = [{k: v for k, v in e.items() if k != "input"} for e in exc.errors()]
+        detail = json_safe_detail(jsonable_encoder(errors))
         if api_request(request):
             return api_error(422, "validation_error", "request validation failed", detail)
         return JSONResponse(status_code=422, content={"detail": detail})
@@ -566,6 +572,12 @@ def create_app() -> FastAPI:
     app.state.email_limiter = SlidingWindowLimiter(
         max_requests=5, window_seconds=15 * 60, name="email"
     )
+    # Users' own API keys (spec 2026-12-03, Part 1). None = API_KEY_KEK unset:
+    # the Settings page says key storage is not set up, and saving refuses.
+    # A malformed API_KEY_KEK stops startup with a message that never echoes it.
+    app.state.key_master = build_master_key(settings.api_key_kek)
+    # The one door to Anthropic for the key check; tests replace it with a fake.
+    app.state.key_checker = check_key
     app.state.ip_limiter = SlidingWindowLimiter(max_requests=30, window_seconds=15 * 60, name="ip")
     # The public corridor-board route has no session to key a limiter off, so
     # it buckets by IP like `ip_limiter` above but keeps its OWN counter:

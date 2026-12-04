@@ -141,8 +141,9 @@ def test_leftover_edition_settings_change_nothing(make_app, monkeypatch, _base_e
 # 2026-11-03, workspace removal: 120 -> 51. The old full_edition_routes.txt held
 # the FULL edition; all 69 paths that left are under REMOVED_PREFIXES, and none
 # was added.
+# 2026-12-04, per-user keys slice 1: 51 -> 52 (+/api/me/api-key).
 _BASELINE = Path(__file__).with_name("app_routes.txt")
-_BASELINE_SIZE = 51
+_BASELINE_SIZE = 52
 
 
 def test_the_route_set_matches_the_committed_baseline(make_app, _base_env):
