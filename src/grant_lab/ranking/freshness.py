@@ -279,6 +279,18 @@ def enqueue_stale_pairs(
                 JOIN calls fc ON fc.source_id = x.source_id
                 WHERE x.profile_id = p.id AND fc.id = wc.call_id
               )
+              -- A pair with an active job is never offered to the INSERT.
+              -- ON CONFLICT would wait on the worker's open transaction (it
+              -- holds an update on its RUNNING row for the whole rating); a
+              -- funder switched back on runs this under the profile row lock
+              -- the worker's CallRanking FK check needs, so that wait is a
+              -- deadlock. A plain read never waits. Same status set as
+              -- uq_ranking_jobs_active_pair; ON CONFLICT stays the backstop.
+              AND NOT EXISTS (
+                SELECT 1 FROM ranking_jobs aj
+                WHERE aj.call_id = wc.call_id AND aj.profile_id = p.id
+                  AND aj.status IN ('pending', 'running')
+              )
               AND NOT EXISTS (
                 SELECT 1 FROM call_rankings cr
                 WHERE cr.call_id = wc.call_id AND cr.profile_id = p.id
