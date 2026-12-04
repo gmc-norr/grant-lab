@@ -61,6 +61,13 @@ def check_key(
             extra={"event": "api_key_check_unavailable", "error_type": type(e).__name__},
         )
         return "unavailable"
+    except Exception as e:
+        # An unexpected reply (e.g. a proxy's HTML page) must not become a 500.
+        _logger.warning(
+            "api_key.check_unavailable",
+            extra={"event": "api_key_check_unavailable", "error_type": type(e).__name__},
+        )
+        return "unavailable"
     finally:
         client.close()
     return "working"

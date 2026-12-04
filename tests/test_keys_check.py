@@ -120,3 +120,16 @@ def test_the_key_never_reaches_a_log(caplog):
     text = "\n".join(r.getMessage() + repr(r.__dict__) for r in caplog.records)
     assert KEY not in text
     assert KEY[13:-4] not in text
+
+
+def test_a_non_json_reply_is_unavailable(caplog):
+    # A TLS-intercepting proxy or captive portal answers 200 with an HTML page.
+    caplog.set_level(logging.DEBUG)
+    transport, seen = _transport(
+        lambda r: httpx.Response(200, headers={"content-type": "text/html"}, text="<html>hi</html>")
+    )
+    assert check_key(KEY, transport=transport) == "unavailable"
+    assert len(seen) == 1
+    text = "\n".join(r.getMessage() + repr(r.__dict__) for r in caplog.records)
+    assert KEY not in text
+    assert KEY[13:-4] not in text
