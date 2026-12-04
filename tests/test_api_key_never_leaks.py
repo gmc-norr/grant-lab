@@ -15,7 +15,15 @@ from sqlalchemy import text
 from grant_lab.db.models import User
 
 KEY = "sk-ant-api03-" + "Hq7" * 15 + "lk42"
-NEEDLES = (KEY, KEY[13:-4], KEY[20:40])
+_RAW = KEY.encode()
+NEEDLES = (
+    KEY,
+    KEY[13:-4],
+    KEY[20:40],
+    base64.b64encode(_RAW).decode(),
+    base64.urlsafe_b64encode(_RAW).decode(),
+    _RAW.hex(),
+)
 
 
 def _found(blob: str) -> list[str]:
@@ -58,9 +66,22 @@ def test_a_saved_key_never_comes_back(
     # The walk must cover the real surface, not an empty list: 23 GET paths
     # measured at the plan's base (2026-12-04, SPA_MODE=disabled).
     assert len(paths) >= 20
+    statuses: dict[str, int] = {}
+    settings_body = ""
     for path in paths:
         resp = client.get(path, follow_redirects=False)
         assert _found(resp.text) == [], path
+        statuses[path] = resp.status_code
+        if path == "/api/me/settings":
+            settings_body = resp.text
+    # A walk of 401/403/404 replies would pass vacuously. The settings page
+    # knows about the key (it shows the last four characters), so it must be
+    # a real 200 that says so, and enough other pages must really answer.
+    assert statuses["/api/me/settings"] == 200
+    assert KEY[-4:] in settings_body
+    ok = sum(1 for code in statuses.values() if code == 200)
+    # Measured 2026-12-04: 11 GET paths answered 200.
+    assert ok >= 11, statuses
 
     # The DB: every column of every table that could hold it, as Postgres stores it.
     with pg_session_factory() as s:
@@ -69,9 +90,27 @@ def test_a_saved_key_never_comes_back(
             .mappings()
             .one()
         )
-    for name, value in row.items():
-        blob = bytes(value) if isinstance(value, bytes | memoryview) else str(value).encode()
-        assert not any(n.encode() in blob for n in NEEDLES), name
+        for name, value in row.items():
+            blob = bytes(value) if isinstance(value, bytes | memoryview) else str(value).encode()
+            assert not any(n.encode() in blob for n in NEEDLES), name
+        # Every text-like column of every table in the public schema.
+        cols = s.execute(
+            text(
+                "SELECT c.table_name, c.column_name FROM information_schema.columns c "
+                "JOIN information_schema.tables t "
+                "ON t.table_schema = c.table_schema AND t.table_name = c.table_name "
+                "WHERE c.table_schema = 'public' AND t.table_type = 'BASE TABLE' "
+                "AND c.data_type IN ('text', 'character varying', 'json', 'jsonb')"
+            )
+        ).all()
+        assert len(cols) > 50, len(cols)  # the scan sees the real schema
+        for table, column in cols:
+            for needle in NEEDLES:
+                hit = s.execute(
+                    text(f'SELECT 1 FROM "{table}" WHERE "{column}"::text LIKE :n LIMIT 1'),
+                    {"n": f"%{needle}%"},
+                ).first()
+                assert hit is None, (table, column)
 
     # The logs, including every record's extra fields.
     assert caplog.records
