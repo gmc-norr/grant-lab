@@ -1,3 +1,4 @@
+import { useCallback, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { api, unwrap } from "./client";
@@ -35,6 +36,46 @@ export function useSaveSubscriptions() {
   return useMutation({
     mutationFn: async (profile_ids: number[]) =>
       unwrap(await api.PUT("/api/me/subscriptions", { body: { profile_ids } })),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["me-settings"] }),
+  });
+}
+
+export type ApiKeySummary = components["schemas"]["ApiKeyOut"];
+
+// Not a useMutation, on purpose: TanStack keeps a mutation's variables (here,
+// the plaintext key) in the MutationCache after it settles, even after
+// reset(). The key goes straight into the request; only the returned summary
+// (last four characters) is cached.
+export function useSaveApiKey() {
+  const qc = useQueryClient();
+  const [isPending, setPending] = useState(false);
+  const [error, setError] = useState<unknown>(null);
+  const save = useCallback(
+    async (apiKey: string): Promise<boolean> => {
+      setPending(true);
+      setError(null);
+      try {
+        const summary = unwrap(await api.PUT("/api/me/api-key", { body: { api_key: apiKey } }));
+        qc.setQueryData<AccountSettings>(["me-settings"], (old) =>
+          old ? { ...old, api_key: summary } : old,
+        );
+        return true;
+      } catch (e) {
+        setError(e);
+        return false;
+      } finally {
+        setPending(false);
+      }
+    },
+    [qc],
+  );
+  return { save, isPending, error };
+}
+
+export function useDeleteApiKey() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async () => unwrap(await api.DELETE("/api/me/api-key", {})),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["me-settings"] }),
   });
 }

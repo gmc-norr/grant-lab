@@ -1,13 +1,15 @@
 import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { QueryClient } from "@tanstack/react-query";
 import { afterEach, expect, it, vi } from "vitest";
 
+import type { AccountSettings } from "../api/account";
 import * as clientMod from "../api/client";
 import { renderWithProviders } from "../test-utils";
 import { Settings } from "./Settings";
 
 afterEach(() => { vi.restoreAllMocks(); });
 
-const SETTINGS = {
+const SETTINGS: AccountSettings = {
   name: "Pär", email: "p@umu.se", is_admin: false,
   google_oidc_enabled: true, google_linked: false, has_password: true,
   digest_email_enabled: true,
@@ -15,9 +17,10 @@ const SETTINGS = {
     { id: 1, name: "Group A", subscribed: true },
     { id: 2, name: "Group B", subscribed: false },
   ],
+  api_key: null, api_key_storage_enabled: true,
 };
 
-function mockGet(payload = SETTINGS) {
+function mockGet(payload: AccountSettings = SETTINGS) {
   return vi.spyOn(clientMod.api, "GET").mockResolvedValue({ data: payload, error: undefined } as never);
 }
 
@@ -153,4 +156,93 @@ it("with email on, makes the Monday promise and no 'not switched on' note", asyn
   renderWithProviders(<Settings />);
   expect(await screen.findByText(/whose Monday-morning digest you want emailed to you/)).toBeInTheDocument();
   expect(screen.queryByText(/not switched on yet/)).toBeNull();
+});
+
+const SAVED: NonNullable<AccountSettings["api_key"]> = {
+  last4: "ab12", status: "working",
+  checked_at: "2026-12-04T09:00:00Z", updated_at: "2026-12-04T09:00:00Z",
+};
+const TYPED = "sk-ant-api03-SECRETSECRETSECRETSECRETab12";
+
+it("saves a key, clears the field, and keeps the key out of every cache", async () => {
+  mockGet();
+  const put = vi.spyOn(clientMod.api, "PUT").mockResolvedValue({ data: SAVED, error: undefined } as never);
+  const queryClient = new QueryClient();
+  renderWithProviders(<Settings />, { queryClient });
+  const input = await screen.findByLabelText(/your key/i);
+  fireEvent.change(input, { target: { value: TYPED } });
+  fireEvent.click(screen.getByRole("button", { name: /check and save key/i }));
+  await waitFor(() =>
+    expect(put).toHaveBeenCalledWith("/api/me/api-key", { body: { api_key: TYPED } }),
+  );
+  await waitFor(() => expect(input).not.toBeInTheDocument());
+  expect(await screen.findByText(/sk-ant-…ab12/)).toBeInTheDocument();
+  expect(document.body.textContent).not.toContain("SECRETSECRET");
+  const cached = JSON.stringify([
+    queryClient.getMutationCache().getAll().map((m) => m.state),
+    queryClient.getQueryCache().getAll().map((q) => q.state.data),
+  ]);
+  expect(cached).not.toContain("SECRETSECRET");
+});
+
+it("shows a saved key as last four with Replace and Delete", async () => {
+  mockGet({ ...SETTINGS, api_key: SAVED });
+  renderWithProviders(<Settings />);
+  expect(await screen.findByText(/sk-ant-…ab12/)).toBeInTheDocument();
+  expect(screen.getByText(/working/i)).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: /replace key/i })).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: /delete key/i })).toBeInTheDocument();
+  expect(screen.queryByLabelText(/your key/i)).toBeNull();
+});
+
+it("deletes a key after confirming", async () => {
+  mockGet({ ...SETTINGS, api_key: SAVED });
+  vi.spyOn(window, "confirm").mockReturnValue(true);
+  const del = vi.spyOn(clientMod.api, "DELETE").mockResolvedValue({ data: { deleted: true }, error: undefined } as never);
+  renderWithProviders(<Settings />);
+  fireEvent.click(await screen.findByRole("button", { name: /delete key/i }));
+  await waitFor(() => expect(del).toHaveBeenCalledWith("/api/me/api-key", {}));
+});
+
+it("shows the server's refusal and keeps what was typed", async () => {
+  mockGet();
+  vi.spyOn(clientMod.api, "PUT").mockResolvedValue({
+    error: { error: { code: "bad_request", message: "Anthropic did not accept this key." } },
+  } as never);
+  renderWithProviders(<Settings />);
+  const input = await screen.findByLabelText(/your key/i);
+  fireEvent.change(input, { target: { value: "sk-ant-api03-wrongwrongwrongwrongwrong" } });
+  fireEvent.click(screen.getByRole("button", { name: /check and save key/i }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("Anthropic did not accept this key.");
+  expect(input).toHaveValue("sk-ant-api03-wrongwrongwrongwrongwrong");
+});
+
+it("says so when the server cannot store keys", async () => {
+  mockGet({ ...SETTINGS, api_key_storage_enabled: false });
+  renderWithProviders(<Settings />);
+  expect(await screen.findByText(/isn't set up on this server/i)).toBeInTheDocument();
+  expect(screen.queryByLabelText(/your key/i)).toBeNull();
+});
+
+it("still lets you delete a saved key when storage is switched off", async () => {
+  // API_KEY_KEK removed after a key was saved: the row is still there, and
+  // DELETE needs no master key, so the page must still offer it.
+  mockGet({ ...SETTINGS, api_key: SAVED, api_key_storage_enabled: false });
+  renderWithProviders(<Settings />);
+  expect(await screen.findByText(/sk-ant-…ab12/)).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: /delete key/i })).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: /replace key/i })).toBeNull();
+  expect(screen.getByText(/isn't set up on this server/i)).toBeInTheDocument();
+});
+
+it("tells the user to set a spend limit on a separate workspace", async () => {
+  mockGet();
+  renderWithProviders(<Settings />);
+  expect(await screen.findByText(/spend limit/i)).toHaveTextContent(/workspace/i);
+});
+
+it("says that saving a key costs nothing yet", async () => {
+  mockGet();
+  renderWithProviders(<Settings />);
+  expect(await screen.findByText(/not used yet/i)).toBeInTheDocument();
 });

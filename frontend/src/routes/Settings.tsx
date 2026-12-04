@@ -14,11 +14,13 @@ import {
   Title,
 } from "@mantine/core";
 
-import type { AccountSettings } from "../api/account";
+import type { AccountSettings, ApiKeySummary } from "../api/account";
 import { apiErrorMessage } from "../api/client";
 import {
   useAccountSettings,
   useChangePassword,
+  useDeleteApiKey,
+  useSaveApiKey,
   useSaveSubscriptions,
   useUpdateName,
 } from "../api/account";
@@ -54,6 +56,7 @@ function SettingsForm({ data }: { data: AccountSettings }) {
         </Text>
       </div>
       <NameSection initial={data.name ?? ""} />
+      <ApiKeySection summary={data.api_key ?? null} storageEnabled={data.api_key_storage_enabled} />
       {data.google_oidc_enabled && <GoogleSection linked={data.google_linked} />}
       {data.has_password && <PasswordSection />}
       <SubscriptionsSection profiles={data.profiles} emailEnabled={data.digest_email_enabled} />
@@ -271,6 +274,123 @@ function SubscriptionsSection({
           </Group>
         </Stack>
       </form>
+    </SectionCard>
+  );
+}
+
+const KEY_STATUS_LABEL: Record<string, string> = {
+  working: "working",
+  rejected: "not accepted by Anthropic",
+  out_of_credit: "out of credit",
+  spend_limit: "spend limit reached",
+};
+
+function ApiKeySection({
+  summary,
+  storageEnabled,
+}: {
+  summary: ApiKeySummary | null;
+  storageEnabled: boolean;
+}) {
+  const [value, setValue] = useState("");
+  const [replacing, setReplacing] = useState(false);
+  const save = useSaveApiKey();
+  const remove = useDeleteApiKey();
+  // Saving and replacing need the master key; showing and deleting a saved
+  // key do not, so they stay available when storage is switched off.
+  const showForm = storageEnabled && (!summary || replacing);
+  return (
+    <SectionCard title="Anthropic API key">
+      <Stack gap="sm">
+        <Text size="sm">
+          Soon, matching will run on your own Anthropic API key, so you pay for your own matching.
+          Your key is not used yet: saving it now only checks it and stores it. After you save it,
+          the key is stored encrypted and is never shown again, to anyone.
+        </Text>
+        <Text size="sm" c="dimmed">
+          Tip: in the Anthropic Console, make a separate workspace for this app, set a monthly spend
+          limit on that workspace, and create the key inside it. Spend limits apply to a workspace,
+          not to a single key.
+        </Text>
+        {!storageEnabled && (
+          <Text role="status">Saving keys isn't set up on this server yet. Ask an admin.</Text>
+        )}
+        {summary && (
+          <Text>
+            Saved key: <Code>sk-ant-…{summary.last4}</Code> ·{" "}
+            {KEY_STATUS_LABEL[summary.status] ?? summary.status} · checked{" "}
+            {new Date(summary.checked_at).toLocaleDateString()}
+          </Text>
+        )}
+        {showForm && (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void save.save(value).then((ok) => {
+                if (ok) {
+                  setValue("");
+                  setReplacing(false);
+                }
+              });
+            }}
+          >
+            <Stack gap="sm">
+              <PasswordInput
+                label={summary ? "Your new key" : "Your key"}
+                placeholder="sk-ant-…"
+                autoComplete="off"
+                value={value}
+                onChange={(e) => setValue(e.currentTarget.value)}
+              />
+              <Group gap="sm">
+                <Button type="submit" disabled={save.isPending || value.trim() === ""}>
+                  {save.isPending ? "Checking…" : "Check and save key"}
+                </Button>
+                {summary && (
+                  <Button
+                    variant="default"
+                    onClick={() => {
+                      setReplacing(false);
+                      setValue("");
+                    }}
+                  >
+                    Cancel
+                  </Button>
+                )}
+              </Group>
+            </Stack>
+          </form>
+        )}
+        {summary && !showForm && (
+          <Group gap="sm">
+            {storageEnabled && (
+              <Button variant="default" onClick={() => setReplacing(true)}>
+                Replace key
+              </Button>
+            )}
+            <Button
+              color="red"
+              variant="light"
+              disabled={remove.isPending}
+              onClick={() => {
+                if (window.confirm("Delete your saved Anthropic key?")) remove.mutate();
+              }}
+            >
+              Delete key
+            </Button>
+          </Group>
+        )}
+        {save.error != null && (
+          <Text role="alert" c="red" size="sm">
+            {apiErrorMessage(save.error, "Couldn't save the key. Please try again.")}
+          </Text>
+        )}
+        {remove.isError && (
+          <Text role="alert" c="red" size="sm">
+            {apiErrorMessage(remove.error, "Couldn't delete the key. Please try again.")}
+          </Text>
+        )}
+      </Stack>
     </SectionCard>
   );
 }
