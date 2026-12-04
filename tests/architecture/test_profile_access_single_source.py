@@ -120,6 +120,8 @@ DELEGATION_PINS: dict[str, str] = {
     "web/api/profiles.py::replace_profile_viewers": "_profile_for_edit",
     "web/api/profiles.py::add_profile_viewer": "_profile_for_edit",
     "web/api/profiles.py::set_profile_visibility": "_profile_for_edit",
+    "web/api/profiles.py::list_profile_funders": "_profile_for_edit",
+    "web/api/profiles.py::set_profile_funder": "_profile_for_edit",
     # The decision write route. `hide_call` itself contains no `can_read_profile`
     # call -- it delegates the whole check to `_readable_active_profile_or_404`
     # (pinned above), which is the shape this dict exists for. What must not
@@ -176,6 +178,8 @@ EXPECTED_DELEGATION_PINS = frozenset(
         "web/api/profiles.py::replace_profile_viewers",
         "web/api/profiles.py::add_profile_viewer",
         "web/api/profiles.py::set_profile_visibility",
+        "web/api/profiles.py::list_profile_funders",
+        "web/api/profiles.py::set_profile_funder",
         "web/api/calls.py::hide_call",
         "web/api/calls.py::save_call",
         "web/api/calls.py::get_decision_counts",

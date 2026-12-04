@@ -42,6 +42,8 @@
 /api/me/subscriptions
 /api/profiles
 /api/profiles/{profile_id}
+/api/profiles/{profile_id}/funders
+/api/profiles/{profile_id}/funders/{slug}
 /api/profiles/{profile_id}/owner
 /api/profiles/{profile_id}/viewers
 /api/profiles/{profile_id}/visibility

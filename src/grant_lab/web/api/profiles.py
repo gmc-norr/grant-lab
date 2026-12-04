@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+from dataclasses import asdict
 from types import SimpleNamespace
 from typing import Literal
 
@@ -33,9 +35,12 @@ from grant_lab.profiles.forms import (
     parse_members_strict,
     split_lines,
 )
+from grant_lab.profiles.funders import UnknownFunderError, list_funders, set_funder_included
+from grant_lab.ranking.freshness import FreshnessContext
 from grant_lab.web.profile_access import can_read_profile, readable_profile_ids
 
 router = APIRouter()
+_logger = logging.getLogger(__name__)
 
 
 class ProfileListItemOut(BaseModel):
@@ -156,7 +161,7 @@ def _profile_for_edit(session, *, profile_id: int, user: User) -> Profile:
     #
     # The lock lives here rather than in the transfer handler on purpose:
     # locking one caller would leave the other six racing it. The cost is that
-    # SEVEN call sites inherit it, reaching SIXTEEN routes -- and FIVE of those
+    # NINE call sites inherit it, reaching EIGHTEEN routes -- and SIX of those
     # are reads, which now take an exclusive row lock they do not need:
     #
     # Named, not numbered: line citations here were invalidated twice by other
@@ -166,6 +171,8 @@ def _profile_for_edit(session, *, profile_id: int, user: User) -> Profile:
     #   PUT  /profiles/{id}/viewers     replace_profile_viewers
     #   POST /profiles/{id}/viewers     add_profile_viewer
     #   PUT  /profiles/{id}/visibility  set_profile_visibility
+    #   GET  /profiles/{id}/funders         list_profile_funders    <- READ
+    #   PUT  /profiles/{id}/funders/{slug}  set_profile_funder
     #   PUT  /profiles/{id}/owner       transfer_profile_owner
     #   POST /boards                    boards.py::create_board
     #   (via boards.py::_board_for_edit) 10 board routes, of which
@@ -775,6 +782,73 @@ def set_profile_visibility(
         p.visibility = body.visibility
         session.commit()
     return ProfileVisibilityOut(visibility=body.visibility)
+
+
+class FunderOut(BaseModel):
+    slug: str
+    name: str
+    open_calls: int = Field(description="Open calls from this funder right now.")
+    included: bool = Field(description="This profile is matched against this funder's calls.")
+
+
+class FundersOut(BaseModel):
+    funders: list[FunderOut]
+
+
+class FunderIn(BaseModel):
+    included: bool = Field(description="True: match this profile against the funder's calls.")
+
+
+@router.get("/profiles/{profile_id}/funders", response_model=FundersOut)
+def list_profile_funders(
+    request: Request,
+    profile_id: int,
+    user: User = Depends(get_current_user),  # noqa: B008
+):
+    sf = request.app.state.session_factory
+    with sf() as session:
+        _profile_for_edit(session, profile_id=profile_id, user=user)
+        rows = list_funders(session, profile_id=profile_id)
+    return FundersOut(funders=[FunderOut(**asdict(r)) for r in rows])
+
+
+@router.put("/profiles/{profile_id}/funders/{slug}", response_model=FundersOut)
+def set_profile_funder(
+    request: Request,
+    profile_id: int,
+    slug: str,
+    body: FunderIn,
+    user: User = Depends(get_current_user),  # noqa: B008
+):
+    """Per-user keys spec, Part 2 "Funder choice". ONE funder per request, so
+    two tabs that each switch a different funder cannot undo each other. The
+    profile row lock taken by _profile_for_edit runs two requests for one
+    profile one after the other."""
+    sf = request.app.state.session_factory
+    ctx = FreshnessContext.from_settings(request.app.state.settings)
+    with sf() as session:
+        _profile_for_edit(session, profile_id=profile_id, user=user)
+        try:
+            change = set_funder_included(
+                session, profile_id=profile_id, slug=slug, included=body.included, ctx=ctx
+            )
+        except UnknownFunderError:
+            raise HTTPException(status_code=404, detail="unknown funder") from None
+        rows = list_funders(session, profile_id=profile_id)
+        session.commit()
+    _logger.info(
+        "profile.funder_changed",
+        extra={
+            "event": "profile_funder_changed",
+            "profile_id": profile_id,
+            "slug": slug,
+            "included": body.included,
+            "changed": change.changed,
+            "dropped_jobs": change.dropped_jobs,
+            "queued_jobs": change.queued_jobs,
+        },
+    )
+    return FundersOut(funders=[FunderOut(**asdict(r)) for r in rows])
 
 
 class ProfileTransferIn(BaseModel):
