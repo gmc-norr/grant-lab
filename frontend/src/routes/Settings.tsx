@@ -350,6 +350,7 @@ function ApiKeySection({
                   <Button
                     variant="default"
                     onClick={() => {
+                      save.reset();
                       setReplacing(false);
                       setValue("");
                     }}
@@ -364,7 +365,13 @@ function ApiKeySection({
         {summary && !showForm && (
           <Group gap="sm">
             {storageEnabled && (
-              <Button variant="default" onClick={() => setReplacing(true)}>
+              <Button
+                variant="default"
+                onClick={() => {
+                  save.reset();
+                  setReplacing(true);
+                }}
+              >
                 Replace key
               </Button>
             )}

@@ -72,7 +72,9 @@ export function useSaveApiKey() {
     },
     [qc],
   );
-  return { save, isPending, error };
+  // Forget a refusal the user has moved on from (Cancel, Replace).
+  const reset = useCallback(() => setError(null), []);
+  return { save, isPending, error, reset };
 }
 
 export function useDeleteApiKey() {

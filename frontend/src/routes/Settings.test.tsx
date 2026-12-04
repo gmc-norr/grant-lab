@@ -196,12 +196,33 @@ it("shows a saved key as last four with Replace and Delete", async () => {
 });
 
 it("deletes a key after confirming", async () => {
-  mockGet({ ...SETTINGS, api_key: SAVED });
+  // The first read has the key; the refresh after the delete does not.
+  const get = mockGet({ ...SETTINGS, api_key: SAVED });
+  get.mockResolvedValue({ data: { ...SETTINGS, api_key: null }, error: undefined } as never);
+  get.mockResolvedValueOnce({ data: { ...SETTINGS, api_key: SAVED }, error: undefined } as never);
   vi.spyOn(window, "confirm").mockReturnValue(true);
   const del = vi.spyOn(clientMod.api, "DELETE").mockResolvedValue({ data: { deleted: true }, error: undefined } as never);
   renderWithProviders(<Settings />);
   fireEvent.click(await screen.findByRole("button", { name: /delete key/i }));
   await waitFor(() => expect(del).toHaveBeenCalledWith("/api/me/api-key", {}));
+  // What the user sees after Delete: the empty form, and no saved key.
+  expect(await screen.findByLabelText(/your key/i)).toBeInTheDocument();
+  expect(screen.queryByText(/sk-ant-…ab12/)).toBeNull();
+});
+
+it("Cancel after a refused replace clears the stale error and keeps the saved key", async () => {
+  mockGet({ ...SETTINGS, api_key: SAVED });
+  vi.spyOn(clientMod.api, "PUT").mockResolvedValue({
+    error: { error: { code: "bad_request", message: "Anthropic did not accept this key." } },
+  } as never);
+  renderWithProviders(<Settings />);
+  fireEvent.click(await screen.findByRole("button", { name: /replace key/i }));
+  fireEvent.change(screen.getByLabelText(/your new key/i), { target: { value: "sk-ant-api03-wrongwrongwrongwrongwrong" } });
+  fireEvent.click(screen.getByRole("button", { name: /check and save key/i }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("Anthropic did not accept this key.");
+  fireEvent.click(screen.getByRole("button", { name: /cancel/i }));
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.getByText(/sk-ant-…ab12/)).toBeInTheDocument();
 });
 
 it("shows the server's refusal and keeps what was typed", async () => {
