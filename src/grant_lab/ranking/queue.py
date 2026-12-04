@@ -9,6 +9,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from grant_lab.db.models import RankingJob, RankingJobStatus
+from grant_lab.profiles.funders import call_switched_off
 from grant_lab.ranking.freshness import FreshnessContext, enqueue_stale_pairs
 
 _logger = logging.getLogger(__name__)
@@ -32,7 +33,8 @@ def enqueue_for_pair(session: Session, *, call_id: int, profile_id: int) -> bool
     Idempotent: ON CONFLICT DO NOTHING against the partial unique index
     on (call_id, profile_id) WHERE status IN ('pending', 'running').
     Returns True if a row was inserted, False if an active job already
-    existed for the pair.
+    existed for the pair. Also returns False, without inserting, when the
+    call's source is switched off for this profile (per-user keys spec, Part 2).
 
     Why ON CONFLICT (not try/except IntegrityError + rollback): callers
     typically run inside a larger transaction (the orchestrator wraps
@@ -44,6 +46,8 @@ def enqueue_for_pair(session: Session, *, call_id: int, profile_id: int) -> bool
     regardless of whether a row was written or skipped. We use
     `inserted_primary_key` instead (non-None tuple on insert, None on skip).
     """
+    if call_switched_off(session, profile_id=profile_id, call_id=call_id):
+        return False
     stmt = (
         insert(RankingJob)
         .values(

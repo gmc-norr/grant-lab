@@ -11,7 +11,8 @@ _logger = logging.getLogger(__name__)
 
 
 def backfill_profile(*, session_factory: sessionmaker, profile_id: int) -> int:
-    """Enqueue every OPEN call (deadline NULL or in the future) for this profile.
+    """Enqueue every OPEN call (deadline NULL or in the future) from a switched-on
+    funder for this profile.
 
     No freshness check and no dead-letter suppression (ranking spec D4): backfill
     runs only after a human act. post_edit fires only when the profile's rank
@@ -31,7 +32,12 @@ def backfill_profile(*, session_factory: sessionmaker, profile_id: int) -> int:
                 INSERT INTO ranking_jobs (call_id, profile_id, status)
                 SELECT c.id, :profile_id, 'pending'
                 FROM calls c
-                WHERE c.deadline IS NULL OR c.deadline > now()
+                WHERE (c.deadline IS NULL OR c.deadline > now())
+                  -- Funder choice (per-user keys spec, Part 2).
+                  AND NOT EXISTS (
+                    SELECT 1 FROM profile_excluded_sources x
+                    WHERE x.profile_id = :profile_id AND x.source_id = c.source_id
+                  )
                 ON CONFLICT (call_id, profile_id)
                   WHERE status IN ('pending', 'running') DO NOTHING
                 """

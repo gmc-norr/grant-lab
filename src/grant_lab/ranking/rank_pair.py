@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -77,6 +78,12 @@ class RankResult:
     escalation_wanted: bool = False
 
 
+class PairNoLongerWanted(Exception):
+    """rank_pair's `still_wanted()` said no right before a paid request
+    (per-user keys spec, Part 2 "Funder choice"). Nothing failed: the worker
+    marks the job DONE and writes no ranking."""
+
+
 def rank_pair(
     *,
     client: OllamaClient,
@@ -88,6 +95,7 @@ def rank_pair(
     remote_client=None,  # AnthropicClient | None
     escalation_min_score: int = 45,
     logprobs_enabled: bool = False,
+    still_wanted: Callable[[], bool] | None = None,
 ) -> RankResult:
     """Run gates → local LLM → parse → verify quotes → aggregate →
     (maybe) escalate to the remote LLM. Returns a structured RankResult.
@@ -214,6 +222,12 @@ def rank_pair(
             escalation_outcome=None,
             escalation_wanted=escalation_wanted,
         )
+
+    # Funder choice (per-user keys spec, Part 2): the local rating can run long
+    # enough for the owner to switch this funder off. Ask again right before
+    # the paid request, not only when the job started (plan review 2026-12-04).
+    if still_wanted is not None and not still_wanted():
+        raise PairNoLongerWanted
 
     # Escalate: re-run on the remote client with analysis enabled. No
     # logprobs kwargs — AnthropicClient.chat() rejects them (the API

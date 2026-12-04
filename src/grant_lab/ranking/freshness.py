@@ -159,22 +159,23 @@ def next_escalation_state(
     return "pending", prev_failures
 
 
-def _profile_rows(session: Session):
+def _profile_rows(session: Session, profile_ids: list[int] | None = None):
     """Active profiles, column-limited: rank_fingerprint never reads the vector.
     tests/test_ranking_queue_row_parity.py pins that these rows hash like
-    loaded Profiles."""
-    return session.execute(
-        select(
-            Profile.id,
-            Profile.name,
-            Profile.kind,
-            Profile.description,
-            Profile.structured,
-            Profile.budget_currency,
-            Profile.embedding_fingerprint,
-            Profile.embedding_model,
-        ).where(Profile.is_active.is_(True))
-    ).all()
+    loaded Profiles. `profile_ids` limits the rows to those profiles."""
+    stmt = select(
+        Profile.id,
+        Profile.name,
+        Profile.kind,
+        Profile.description,
+        Profile.structured,
+        Profile.budget_currency,
+        Profile.embedding_fingerprint,
+        Profile.embedding_model,
+    ).where(Profile.is_active.is_(True))
+    if profile_ids is not None:
+        stmt = stmt.where(Profile.id.in_(profile_ids))
+    return session.execute(stmt).all()
 
 
 def _open_calls():
@@ -212,7 +213,11 @@ def _call_rows(session: Session, call_ids: list[int] | None):
 
 
 def enqueue_stale_pairs(
-    session: Session, *, ctx: FreshnessContext, call_ids: list[int] | None = None
+    session: Session,
+    *,
+    ctx: FreshnessContext,
+    call_ids: list[int] | None = None,
+    profile_ids: list[int] | None = None,
 ) -> int:
     """Enqueue every stale, unsuppressed (open call x active profile) pair.
 
@@ -226,10 +231,17 @@ def enqueue_stale_pairs(
     to PARSE on the SAME inputs, or was dead-lettered as a `crash` loop
     (pair-wide), or a pre-0081 failed row (no kind, no stamps: the old
     pair-wide rule). A `service` or `error` failure never suppresses.
+
+    `profile_ids=None` means every active profile; a list limits the candidates
+    (a funder switched back on, profiles/funders.py). A pair whose call's source
+    is switched off for its profile is never queued (per-user keys spec, Part 2
+    "Funder choice").
     """
     if call_ids is not None and not call_ids:
         return 0
-    profiles = _profile_rows(session)
+    if profile_ids is not None and not profile_ids:
+        return 0
+    profiles = _profile_rows(session, profile_ids)
     if not profiles:
         # An empty VALUES list is a syntax error.
         return 0
@@ -260,6 +272,13 @@ def enqueue_stale_pairs(
             CROSS JOIN (VALUES {values_sql}) AS want(profile_id, fingerprint)
             JOIN profiles p ON p.id = want.profile_id
             WHERE p.is_active = true
+              -- Funder choice (per-user keys spec, Part 2): never queue a
+              -- pair whose call's source is switched off for this profile.
+              AND NOT EXISTS (
+                SELECT 1 FROM profile_excluded_sources x
+                JOIN calls fc ON fc.source_id = x.source_id
+                WHERE x.profile_id = p.id AND fc.id = wc.call_id
+              )
               AND NOT EXISTS (
                 SELECT 1 FROM call_rankings cr
                 WHERE cr.call_id = wc.call_id AND cr.profile_id = p.id

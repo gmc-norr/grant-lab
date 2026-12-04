@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import logging
 from datetime import UTC, datetime, timedelta
+from functools import partial
 
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy.orm import Session, sessionmaker
 
 from grant_lab.db.models import Call, CallRanking, CallRankingCriterion, Profile, RankingJob
 from grant_lab.profiles.fingerprint import (
@@ -11,6 +12,7 @@ from grant_lab.profiles.fingerprint import (
     embedding_fingerprint,
     rank_fingerprint,
 )
+from grant_lab.profiles.funders import call_switched_off
 from grant_lab.ranking.criteria import GateStatus
 from grant_lab.ranking.freshness import ScoringConfig, next_escalation_state
 from grant_lab.ranking.ollama_client import LLMError, OllamaClient
@@ -24,7 +26,7 @@ from grant_lab.ranking.queue import (
     revert_to_pending,
     touch_running_job,
 )
-from grant_lab.ranking.rank_pair import RankResult, rank_pair
+from grant_lab.ranking.rank_pair import PairNoLongerWanted, RankResult, rank_pair
 from grant_lab.ranking.remote_attempts import count_today, record_attempt
 
 _logger = logging.getLogger(__name__)
@@ -39,6 +41,12 @@ _logger = logging.getLogger(__name__)
 # would otherwise persist forever. 24h is comfortably more than one 03:30
 # embedding-tick cycle.
 _STALE_VECTOR_MAX_DEFER_HOURS: int = 24
+
+
+def _funder_still_on(session: Session, profile_id: int, call_id: int) -> bool:
+    """Funder choice (per-user keys spec, Part 2), asked twice per job: when it
+    starts, and by rank_pair right before the paid request."""
+    return not call_switched_off(session, profile_id=profile_id, call_id=call_id)
 
 
 def drain_queue(
@@ -197,6 +205,24 @@ def drain_queue(
                         },
                     )
                     continue
+                if not _funder_still_on(session, profile_id, call_id):
+                    # The source was switched off after this job was queued.
+                    # Switching off deletes PENDING jobs, but a claimed batch is
+                    # already RUNNING, and an enqueue that overlaps the switch
+                    # can still add one. DONE, not FAILED, like the inactive
+                    # profile above: nothing failed.
+                    mark_done(session, job_id)
+                    session.commit()
+                    _logger.info(
+                        "ranking.job_skipped_switched_off_source",
+                        extra={
+                            "event": "ranking_job_skipped_switched_off_source",
+                            "job_id": job_id,
+                            "profile_id": profile_id,
+                            "stage": "job_start",
+                        },
+                    )
+                    continue
                 # Defer rather than rank against a vector that has not caught
                 # up. post_edit.py:33-34 states the ordering the request path
                 # honours ("the ranking jobs must see the post-edit vector");
@@ -266,7 +292,23 @@ def drain_queue(
                         logprobs_enabled=logprobs_enabled,
                         remote_client=effective_remote,
                         escalation_min_score=escalation_min_score,
+                        still_wanted=partial(_funder_still_on, session, profile_id, call_id),
                     )
+                except PairNoLongerWanted:
+                    # Switched off while the local rating ran. No paid request
+                    # went out; DONE like the job-start skip above.
+                    mark_done(session, job_id)
+                    session.commit()
+                    _logger.info(
+                        "ranking.job_skipped_switched_off_source",
+                        extra={
+                            "event": "ranking_job_skipped_switched_off_source",
+                            "job_id": job_id,
+                            "profile_id": profile_id,
+                            "stage": "before_remote",
+                        },
+                    )
+                    continue
                 except (LLMError, ParseError) as e:
                     terminal = (attempts + 1) >= MAX_ATTEMPTS
                     mark_failed(
