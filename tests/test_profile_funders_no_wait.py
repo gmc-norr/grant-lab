@@ -7,8 +7,9 @@ ranking/freshness.py::enqueue_stale_pairs inserts the missing pairs. If that
 INSERT offers the running pair to ON CONFLICT, Postgres makes it wait on the
 worker's transaction; when the worker then writes its CallRanking, the FK
 check needs FOR KEY SHARE on the same profile row, and the two deadlock
-(final whole-branch review, finding 1). The pair is now filtered out before
-the INSERT by a plain read of the active job, which never waits.
+(final whole-branch review, finding 1). profiles/funders.py::set_funder_included
+now leaves a call with an active job out of the call ids it hands to
+enqueue_stale_pairs, by a plain read that never waits.
 """
 
 from __future__ import annotations

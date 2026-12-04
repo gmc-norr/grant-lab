@@ -128,8 +128,25 @@ def set_funder_included(
             return _NO_CHANGE
         session.delete(row)
         session.flush()
+        # Leave out calls that already have an active job for this profile
+        # (the status set of uq_ranking_jobs_active_pair). The worker holds an
+        # uncommitted update on its RUNNING row for the whole rating; offering
+        # that pair to enqueue_stale_pairs' ON CONFLICT would wait on the
+        # worker while we hold the profile row lock (_profile_for_edit), and
+        # the worker's CallRanking FK check needs that same row: a deadlock.
+        # This plain read sees the committed RUNNING row without waiting.
+        # Only this path filters: ingest and the nightly reconcile hold no
+        # profile lock, and their wait re-queues a pair whose in-flight
+        # rating read stale inputs.
+        has_active_job = exists().where(
+            RankingJob.call_id == Call.id,
+            RankingJob.profile_id == profile_id,
+            RankingJob.status.in_([RankingJobStatus.PENDING, RankingJobStatus.RUNNING]),
+        )
         call_ids = list(
-            session.scalars(select(Call.id).where(Call.source_id == source_id, _open()))
+            session.scalars(
+                select(Call.id).where(Call.source_id == source_id, _open(), ~has_active_job)
+            )
         )
         queued = enqueue_stale_pairs(session, ctx=ctx, call_ids=call_ids, profile_ids=[profile_id])
         return FunderChange(changed=True, dropped_jobs=0, queued_jobs=queued)
