@@ -8,10 +8,11 @@ digest. New funders are on by default.
 
 **Architecture:** One new table, `profile_excluded_sources` (profile, source), holds the switched-off pairs.
 No row means on. A new module `grant_lab/profiles/funders.py` owns the rule: one SQL predicate for the read
-surfaces, a check for the queue and the worker, and `set_excluded_sources`, which drops pending jobs when a
-funder goes off and queues the missing pairs when it comes back on. Every path that queues jobs filters
-on the table. Two routes, `GET` and `PUT /api/profiles/{id}/funders`, back a new "Funders to match" card
-on the profile page.
+surfaces, a check for the queue and the worker, and `set_funder_included`, which switches ONE funder and
+drops pending jobs when it goes off, or queues the missing pairs when it comes back on. Every path that
+queues jobs filters on the table, and the worker checks the switch at the start of a job and again right
+before the paid Sonnet request. Two routes, `GET /api/profiles/{id}/funders` and
+`PUT /api/profiles/{id}/funders/{slug}`, back a new "Funders to match" card on the profile page.
 
 **Tech Stack:** Python 3.12, FastAPI, SQLAlchemy 2 + Alembic (Postgres 16), pytest + testcontainers,
 React 19 + Mantine + TanStack Query, vitest.
@@ -36,14 +37,34 @@ at `8cbf4867`.
    `web/dashboard.py`). The same reason applies here.
 3. **The weekly digest skips switched-off funders too.** The spec names only the calls list. A digest that
    mails calls from a funder the owner switched off would contradict the switch.
-4. **The worker skips a claimed job whose funder was switched off.** The spec puts this in the slice 4
+4. **The worker skips a job whose funder was switched off, twice over.** The spec puts this in the slice 4
    pre-flight check. Switching off deletes only `pending` jobs, and a drain claims a batch of up to 10 jobs
-   before it works through them. Without this check those jobs would still be rated. It is a few lines,
-   and slice 4 folds it into the full pre-flight.
+   before it works through them. So the worker checks when a job starts, and checks again right before
+   the paid Sonnet request, because the local rating can run long enough for the owner to click in
+   between. Slice 4 folds both into the full pre-flight (`still_wanted` is the hook it reuses).
+
+**Changed after the outside review of 2026-12-04** (five points, all checked against the code):
+
+- **P1, a Sonnet request after the switch:** fixed. `rank_pair` asks `still_wanted()` right before the
+  paid request (Task 2).
+- **P2, an overlapping enqueue can leave one pending job:** NOT fixed with a lock, on purpose. The
+  reviewer proposed a shared lock between the switch and every enqueue path. That would make the
+  owner's click wait behind ingest and the nightly repair, which take every profile at once. The
+  leftover job is harmless: the worker skips it (DONE, no rating, no paid request), and a switch back on
+  re-queues the pair normally. So the worker is the guarantee and the queue filters only keep the queue
+  small. This is written into the Global Constraints.
+- **P2, two tabs undo each other:** fixed. A click sends ONE funder and its new state
+  (`PUT …/funders/{slug}`), applied under the profile row lock (Tasks 3, 4, 6).
+- **P2, the banner counts hidden calls, and the rail counts stay stale:** fixed. `_ranking_counts`
+  skips switched-off funders (Task 5); a saved switch also refreshes `["decision-counts", id]` (Task 6).
+- **P3, Task 3's snippets failed `ruff check`:** the rewritten snippets pass `ruff check` and
+  `ruff format`. (The import-order error is only seen when `profiles/funders.py` does not exist yet;
+  after Task 1 it does.)
 
 **Left out on purpose:** the "Funder" dropdown on the calls page still lists every source; choosing a
-switched-off one shows an empty inbox. The first-save cost estimate (slice 4) is what counts only
-switched-on funders.
+switched-off one shows an empty inbox. Board candidate lists (`boards/queue.py`) still offer calls from a
+switched-off funder that already have a ranking; boards are a separate surface with their own approval
+step. The first-save cost estimate (slice 4) is what counts only switched-on funders.
 
 ## Global Constraints
 
@@ -52,7 +73,10 @@ switched-on funders.
 - Switching a funder must never change any fingerprint and never move `profiles.updated_at`. Contract
   test 12 in the spec: key and funder state are not hashed.
 - Existing rankings are never deleted by a funder switch. They stay, hidden from the inbox and archive.
-- Unknown funder slugs are refused with one 400, `"unknown funder"`, and nothing is written.
+- **The worker is the guarantee.** No paid model request goes out for a pair whose funder is switched off
+  at the moment of the request. The queue filters keep the queue small; they are not the guarantee.
+- One funder per write. A switch changes one (profile, funder) row; no request carries the whole list.
+- An unknown funder slug is refused with one 404, `"unknown funder"`, and nothing is written.
 - Owner-only: the funder routes go through `web/api/profiles.py::_profile_for_edit` (owner or admin; a
   viewer gets 403, someone who cannot read the profile gets 404).
 - New tests that build an app use the `make_app` or `test_client_factory` fixture, never a bare
@@ -369,6 +393,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 - Modify: `src/grant_lab/ranking/freshness.py` (`_profile_rows`, `enqueue_stale_pairs`)
 - Modify: `src/grant_lab/ranking/backfill.py` (`backfill_profile`)
 - Modify: `src/grant_lab/ranking/queue.py` (`enqueue_for_pair`)
+- Modify: `src/grant_lab/ranking/rank_pair.py` (`PairNoLongerWanted`, `rank_pair(…, still_wanted=…)`)
 - Modify: `src/grant_lab/ranking/worker.py` (`drain_queue`, the per-job checks)
 - Test: `tests/test_ranking_funder_choice.py`
 
@@ -377,6 +402,9 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 - Produces: `enqueue_stale_pairs(session, *, ctx, call_ids=None, profile_ids: list[int] | None = None) -> int`.
   `profile_ids=None` means every active profile, as before. A list limits the candidates to those
   profiles, and an empty list returns 0.
+- Produces: `class PairNoLongerWanted(Exception)` in `ranking/rank_pair.py`, and a new keyword
+  `rank_pair(…, still_wanted: Callable[[], bool] | None = None)`. `None` (every other caller) changes
+  nothing. Slice 4 reuses this hook for its pre-flight check before every paid request.
 
 The four queueing paths the spec names, and where each is covered:
 
@@ -505,13 +533,77 @@ def test_the_worker_skips_a_job_whose_source_was_switched_off_after_queueing(
         job = fresh.get(RankingJob, off_job)
         assert job.status == RankingJobStatus.DONE
         assert job.attempts == 0
+
+
+class _Sonnet:
+    """Stands in for the paid remote client and records every request."""
+
+    model = "claude-sonnet-5-5"
+
+    def __init__(self) -> None:
+        self.requests: list[dict] = []
+
+    def chat(self, **kw):
+        self.requests.append(kw)
+        return ollama_clean().chat(messages=kw["messages"], response_format={"type": "json_object"})
+
+
+class _LocalWhileTheOwnerClicks:
+    """The local rater. With click=True the owner switches Vinnova off in
+    another session, committed, while the local rating is still running."""
+
+    def __init__(self, sf, profile_id: int, *, click: bool) -> None:
+        self._inner = ollama_clean()
+        self.model = self._inner.model
+        self._sf, self._profile_id, self._click = sf, profile_id, click
+
+    def chat(self, **kw):
+        if self._click:
+            with self._sf() as other:
+                _switch_off(other, self._profile_id, "vinnova")
+                other.commit()
+        return self._inner.chat(**kw)
+
+
+@pytest.mark.parametrize("click", [False, True])
+def test_no_paid_request_goes_out_after_a_switch_that_lands_mid_rating(
+    session, pg_session_factory, click
+):
+    """click=False is the control: the same pair DOES reach the paid model,
+    which proves this drain escalates at all. click=True: the switch commits
+    after the job-start check passed, so only the check right before the paid
+    request can stop it."""
+    p = make_profile(session)
+    v = make_call(session, source_slug="vinnova")
+    job_id = enqueue_job(session, call_id=v.id, profile_id=p.id)
+    session.commit()
+    sonnet = _Sonnet()
+
+    drain_queue(
+        session_factory=pg_session_factory,
+        client=_LocalWhileTheOwnerClicks(pg_session_factory, p.id, click=click),
+        remote_client=sonnet,
+        embedding_threshold=0.0,
+        escalation_min_score=0,
+        batch_size=5,
+    )
+
+    with pg_session_factory() as fresh:
+        job = fresh.get(RankingJob, job_id)
+        ranking = fresh.get(CallRanking, (v.id, p.id))
+    assert len(sonnet.requests) == (0 if click else 1)
+    assert job.status == RankingJobStatus.DONE
+    assert (ranking is None) is click
 ```
 
 - [ ] **Step 2: Run them and see them fail**
 
 Run: `cd $W && uv run pytest tests/test_ranking_funder_choice.py -q`
 Expected: `test_profile_ids_limits_the_candidates` fails with `TypeError` (no `profile_ids`); the other five
-fail on their assertions, because the switched-off pairs are queued or rated.
+of the first six fail on their assertions, because the switched-off pairs are queued or rated. Of the
+mid-rating test, `click=False` (the control) passes already: the drain escalates and Sonnet gets one
+request. `click=True` fails: Sonnet still gets a request after the switch committed. If the control
+fails, stop: the test does not reach the paid request, and the `click=True` case would prove nothing.
 
 - [ ] **Step 3: Filter `enqueue_stale_pairs` and add `profile_ids`**
 
@@ -621,20 +713,31 @@ switched off for this profile (per-user keys spec, Part 2)."), and make these th
         return False
 ```
 
-- [ ] **Step 6: Skip a claimed job in the worker**
+- [ ] **Step 6: Skip a claimed job in the worker when it starts**
 
-In `src/grant_lab/ranking/worker.py`, add `from grant_lab.profiles.funders import call_switched_off` to the
-imports. In `drain_queue`, directly after the `if not profile.is_active:` block (it ends with `continue`),
-insert:
+In `src/grant_lab/ranking/worker.py`:
+
+1. Change `from sqlalchemy.orm import sessionmaker` to `from sqlalchemy.orm import Session, sessionmaker`, add
+   `from functools import partial` to the standard-library imports, and add
+   `from grant_lab.profiles.funders import call_switched_off` to the `grant_lab` imports.
+2. Add this module-level function directly above `def drain_queue(`:
 
 ```python
-                if call_switched_off(session, profile_id=profile_id, call_id=call_id):
-                    # Funder choice (per-user keys spec, Part 2): the source was
-                    # switched off after this job was queued. Switching off
-                    # deletes PENDING jobs, but a claimed batch is already
-                    # RUNNING. DONE, not FAILED, like the inactive profile
-                    # above: nothing failed. Slice 4's pre-flight check absorbs
-                    # this.
+def _funder_still_on(session: Session, profile_id: int, call_id: int) -> bool:
+    """Funder choice (per-user keys spec, Part 2), asked twice per job: when it
+    starts, and by rank_pair right before the paid request."""
+    return not call_switched_off(session, profile_id=profile_id, call_id=call_id)
+```
+
+3. In `drain_queue`, directly after the `if not profile.is_active:` block (it ends with `continue`), insert:
+
+```python
+                if not _funder_still_on(session, profile_id, call_id):
+                    # The source was switched off after this job was queued.
+                    # Switching off deletes PENDING jobs, but a claimed batch is
+                    # already RUNNING, and an enqueue that overlaps the switch
+                    # can still add one. DONE, not FAILED, like the inactive
+                    # profile above: nothing failed.
                     mark_done(session, job_id)
                     session.commit()
                     _logger.info(
@@ -643,20 +746,79 @@ insert:
                             "event": "ranking_job_skipped_switched_off_source",
                             "job_id": job_id,
                             "profile_id": profile_id,
+                            "stage": "job_start",
                         },
                     )
                     continue
 ```
 
-- [ ] **Step 7: Run the new tests and the ranking tests they touch**
+- [ ] **Step 7: Ask again right before the paid request**
 
-```bash
-cd $W && uv run pytest tests/test_ranking_funder_choice.py tests/test_ranking_freshness_enqueue.py tests/test_ranking_queue.py tests/test_ranking_backfill.py tests/test_ranking_queue_row_parity.py tests/test_ranking_reconcile_staleness.py tests/test_ingestion_enqueues_rankings.py -n 4 --dist loadfile -q
+The job-start check is not enough. The local rating can take tens of seconds, and the owner can switch
+the funder off in that time. The paid Sonnet request comes after it.
+
+In `src/grant_lab/ranking/rank_pair.py`:
+
+1. Add `from collections.abc import Callable` to the standard-library imports.
+2. Add this class directly above `def rank_pair(`:
+
+```python
+class PairNoLongerWanted(Exception):
+    """rank_pair's `still_wanted()` said no right before a paid request
+    (per-user keys spec, Part 2 "Funder choice"). Nothing failed: the worker
+    marks the job DONE and writes no ranking."""
 ```
 
-Expected: all pass, 6 of them new.
+3. Add the keyword `still_wanted: Callable[[], bool] | None = None,` as the last parameter of `rank_pair`, and
+   one docstring line: "`still_wanted`, when given, is asked right before the paid remote request; False
+   raises PairNoLongerWanted and no request is sent."
+4. Directly after the `if not should_escalate:` block (it ends with the local `return RankResult(…)`) and
+   before the `# Escalate: re-run on the remote client` comment, insert:
 
-- [ ] **Step 8: Prove the backfill parentheses matter**
+```python
+    # Funder choice (per-user keys spec, Part 2): the local rating can run long
+    # enough for the owner to switch this funder off. Ask again right before
+    # the paid request, not only when the job started (plan review 2026-12-04).
+    if still_wanted is not None and not still_wanted():
+        raise PairNoLongerWanted
+```
+
+In `src/grant_lab/ranking/worker.py`:
+
+1. Change `from grant_lab.ranking.rank_pair import RankResult, rank_pair` to
+   `from grant_lab.ranking.rank_pair import PairNoLongerWanted, RankResult, rank_pair`.
+2. In the `rank_pair(…)` call inside `drain_queue`, add the last keyword argument
+   `still_wanted=partial(_funder_still_on, session, profile_id, call_id),`. (`partial`, not a lambda: a
+   lambda in the loop trips ruff's B023.)
+3. Directly before `except (LLMError, ParseError) as e:` on that `try`, insert:
+
+```python
+                except PairNoLongerWanted:
+                    # Switched off while the local rating ran. No paid request
+                    # went out; DONE like the job-start skip above.
+                    mark_done(session, job_id)
+                    session.commit()
+                    _logger.info(
+                        "ranking.job_skipped_switched_off_source",
+                        extra={
+                            "event": "ranking_job_skipped_switched_off_source",
+                            "job_id": job_id,
+                            "profile_id": profile_id,
+                            "stage": "before_remote",
+                        },
+                    )
+                    continue
+```
+
+- [ ] **Step 8: Run the new tests and the ranking tests they touch**
+
+```bash
+cd $W && uv run pytest tests/test_ranking_funder_choice.py tests/test_ranking_freshness_enqueue.py tests/test_ranking_queue.py tests/test_ranking_backfill.py tests/test_ranking_queue_row_parity.py tests/test_ranking_reconcile_staleness.py tests/test_ingestion_enqueues_rankings.py tests/test_ranking_worker.py tests/test_ranking_rank_pair.py tests/test_ranking_escalation_state.py -n 4 --dist loadfile -q
+```
+
+Expected: all pass, 8 of them new (6 tests + 2 parametrized cases of the mid-rating test).
+
+- [ ] **Step 9: Prove the backfill parentheses matter**
 
 Back up `src/grant_lab/ranking/backfill.py` with `cp`, delete the two parentheses around
 `c.deadline IS NULL OR c.deadline > now()`, run
@@ -664,11 +826,19 @@ Back up `src/grant_lab/ranking/backfill.py` with `cp`, delete the two parenthese
 Expected: `exit=1` (`make_call` makes calls with no deadline, so the switched-off call is queued). Restore with
 `cp`, confirm with `cmp`, rerun: `exit=0`.
 
-- [ ] **Step 9: Commit**
+- [ ] **Step 10: Prove the check before the paid request bites**
+
+Back up `src/grant_lab/ranking/rank_pair.py` with `cp`, delete the two lines
+`if still_wanted is not None and not still_wanted():` and `raise PairNoLongerWanted`, run
+`cd $W && PYTHONDONTWRITEBYTECODE=1 uv run pytest tests/test_ranking_funder_choice.py -q; echo "exit=$?"`.
+Expected: `exit=1` (the `click=True` case: Sonnet gets one request). Restore with `cp`, confirm with `cmp`,
+rerun: `exit=0`.
+
+- [ ] **Step 11: Commit**
 
 ```bash
-cd $W && uv run ruff check src tests && uv run ruff format src/grant_lab/ranking/freshness.py src/grant_lab/ranking/backfill.py src/grant_lab/ranking/queue.py src/grant_lab/ranking/worker.py tests/test_ranking_funder_choice.py && uv run mypy
-cd $W && git add src/grant_lab/ranking/freshness.py src/grant_lab/ranking/backfill.py src/grant_lab/ranking/queue.py src/grant_lab/ranking/worker.py tests/test_ranking_funder_choice.py && git commit -m "feat(funders): no queueing path or drain rates a call from a funder the profile switched off
+cd $W && uv run ruff check src tests && uv run ruff format src/grant_lab/ranking/freshness.py src/grant_lab/ranking/backfill.py src/grant_lab/ranking/queue.py src/grant_lab/ranking/rank_pair.py src/grant_lab/ranking/worker.py tests/test_ranking_funder_choice.py && uv run mypy
+cd $W && git add src/grant_lab/ranking/freshness.py src/grant_lab/ranking/backfill.py src/grant_lab/ranking/queue.py src/grant_lab/ranking/rank_pair.py src/grant_lab/ranking/worker.py tests/test_ranking_funder_choice.py && git commit -m "feat(funders): no queueing path, drain or paid request rates a call from a funder the profile switched off
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -686,11 +856,14 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
   (`ranking/freshness.py`).
 - Produces:
   - `@dataclass(frozen=True) class FunderRow: slug: str; name: str; open_calls: int; included: bool`
-  - `@dataclass(frozen=True) class FunderChange: switched_off: tuple[str, ...]; switched_on: tuple[str, ...]; dropped_jobs: int; queued_jobs: int`
-  - `class UnknownFunderError(ValueError)` with attribute `slugs: list[str]`
+  - `@dataclass(frozen=True) class FunderChange: changed: bool; dropped_jobs: int; queued_jobs: int`
+  - `class UnknownFunderError(LookupError)` with attribute `slug: str`
   - `list_funders(session, *, profile_id: int) -> list[FunderRow]`, ordered by source name
-  - `set_excluded_sources(session, *, profile_id: int, slugs: Iterable[str], ctx: FreshnessContext) -> FunderChange`.
-    Does not commit.
+  - `set_funder_included(session, *, profile_id: int, slug: str, included: bool, ctx: FreshnessContext) -> FunderChange`.
+    Switches ONE funder. Does not commit. The caller holds the profile row lock.
+
+One funder per call, never the whole list: if a write carried the whole list, two browser tabs that each
+switched off a different funder would undo each other (plan review 2026-12-04).
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -719,11 +892,12 @@ from grant_lab.profiles.funders import (
     FunderRow,
     UnknownFunderError,
     list_funders,
-    set_excluded_sources,
+    set_funder_included,
 )
 from tests.freshness_helpers import ctx_for, enqueue_job, make_call, make_profile
 
 PAST = datetime(2020, 1, 1, tzinfo=UTC)
+EU_NAME = "EU Funding & Tenders Portal"
 
 
 @pytest.fixture()
@@ -732,10 +906,15 @@ def session(pg_session_factory):
         yield s
 
 
+def _set(session, profile, slug: str, included: bool, ctx=None) -> FunderChange:
+    return set_funder_included(
+        session, profile_id=profile.id, slug=slug, included=included, ctx=ctx or ctx_for()
+    )
+
+
 def _jobs(session) -> set[tuple[int, int, str]]:
     return {
-        (j.call_id, j.profile_id, j.status)
-        for j in session.execute(select(RankingJob)).scalars()
+        (j.call_id, j.profile_id, j.status) for j in session.execute(select(RankingJob)).scalars()
     }
 
 
@@ -765,7 +944,7 @@ def test_list_funders_counts_open_calls_and_starts_all_on(session):
     make_call(session, source_slug="eu_portal")
 
     assert list_funders(session, profile_id=p.id) == [
-        FunderRow(slug="eu_portal", name="EU Funding & Tenders Portal", open_calls=1, included=True),
+        FunderRow(slug="eu_portal", name=EU_NAME, open_calls=1, included=True),
         FunderRow(slug="vinnova", name="Vinnova", open_calls=2, included=True),
     ]
 
@@ -782,11 +961,9 @@ def test_switching_off_drops_only_that_profiles_pending_jobs_for_that_source(ses
     running.status = RankingJobStatus.RUNNING
     session.flush()
 
-    change = set_excluded_sources(session, profile_id=p1.id, slugs=["vinnova"], ctx=ctx_for())
+    change = _set(session, p1, "vinnova", False)
 
-    assert change == FunderChange(
-        switched_off=("vinnova",), switched_on=(), dropped_jobs=1, queued_jobs=0
-    )
+    assert change == FunderChange(changed=True, dropped_jobs=1, queued_jobs=0)
     assert _jobs(session) == {
         (e.id, p1.id, "pending"),
         (v.id, p2.id, "pending"),
@@ -800,36 +977,36 @@ def test_switching_off_drops_only_that_profiles_pending_jobs_for_that_source(ses
 def test_switching_back_on_queues_exactly_the_missing_pairs(session):
     ctx = ctx_for()
     p1, p2 = make_profile(session), make_profile(session)
-    set_excluded_sources(session, profile_id=p1.id, slugs=["vinnova"], ctx=ctx)
+    _set(session, p1, "vinnova", False, ctx)
     v_rated = make_call(session, source_slug="vinnova")
     v_missing = make_call(session, source_slug="vinnova")
     make_call(session, source_slug="vinnova", deadline=PAST)
     make_call(session, source_slug="eu_portal")
     _current_ranking(session, v_rated, p1, ctx)
 
-    change = set_excluded_sources(session, profile_id=p1.id, slugs=[], ctx=ctx)
+    change = _set(session, p1, "vinnova", True, ctx)
 
-    assert change == FunderChange(
-        switched_off=(), switched_on=("vinnova",), dropped_jobs=0, queued_jobs=1
-    )
+    assert change == FunderChange(changed=True, dropped_jobs=0, queued_jobs=1)
     # Not the rated pair (its ranking is current), not the closed call, not the
     # EU call (never switched off), and nothing for p2.
     assert _jobs(session) == {(v_missing.id, p1.id, "pending")}
     assert p2.id not in {pid for _c, pid, _s in _jobs(session)}
 
 
-def test_the_same_list_twice_changes_nothing(session):
+def test_the_same_change_twice_changes_nothing(session):
     p = make_profile(session)
-    set_excluded_sources(session, profile_id=p.id, slugs=["vinnova"], ctx=ctx_for())
-    again = set_excluded_sources(session, profile_id=p.id, slugs=["vinnova", "vinnova"], ctx=ctx_for())
-    assert again == FunderChange(switched_off=(), switched_on=(), dropped_jobs=0, queued_jobs=0)
+    no_change = FunderChange(changed=False, dropped_jobs=0, queued_jobs=0)
+    assert _set(session, p, "vinnova", True) == no_change
+    _set(session, p, "vinnova", False)
+    assert _set(session, p, "vinnova", False) == no_change
+    assert session.scalars(select(ProfileExcludedSource)).all() != []
 
 
 def test_an_unknown_slug_is_refused_and_nothing_is_written(session):
     p = make_profile(session)
     with pytest.raises(UnknownFunderError) as err:
-        set_excluded_sources(session, profile_id=p.id, slugs=["vinnova", "nope"], ctx=ctx_for())
-    assert err.value.slugs == ["nope"]
+        _set(session, p, "nope", False)
+    assert err.value.slug == "nope"
     assert session.scalars(select(ProfileExcludedSource)).all() == []
 
 
@@ -842,9 +1019,9 @@ def test_switching_moves_no_fingerprint_and_not_updated_at(session, pg_session_f
         prof = before.get(Profile, p.id)
         fp_before, updated_before = rank_fingerprint(prof), prof.updated_at
 
-    set_excluded_sources(session, profile_id=p.id, slugs=["vinnova"], ctx=ctx_for())
+    _set(session, p, "vinnova", False)
     session.commit()
-    set_excluded_sources(session, profile_id=p.id, slugs=[], ctx=ctx_for())
+    _set(session, p, "vinnova", True)
     session.commit()
 
     with pg_session_factory() as after:
@@ -865,7 +1042,6 @@ In `src/grant_lab/profiles/funders.py`, replace the imports with:
 ```python
 from __future__ import annotations
 
-from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -895,35 +1071,33 @@ class FunderRow:
 
 @dataclass(frozen=True)
 class FunderChange:
-    switched_off: tuple[str, ...]
-    switched_on: tuple[str, ...]
+    changed: bool
     dropped_jobs: int
     queued_jobs: int
 
 
-class UnknownFunderError(ValueError):
-    def __init__(self, slugs: list[str]) -> None:
+_NO_CHANGE = FunderChange(changed=False, dropped_jobs=0, queued_jobs=0)
+
+
+class UnknownFunderError(LookupError):
+    def __init__(self, slug: str) -> None:
         super().__init__("unknown funder")
-        self.slugs = slugs
+        self.slug = slug
 
 
 def _open() -> ColumnElement[bool]:
     return or_(Call.deadline.is_(None), Call.deadline > func.now())
 
 
-def _switched_off_ids(session: Session, profile_id: int) -> set[int]:
-    return set(
+def list_funders(session: Session, *, profile_id: int) -> list[FunderRow]:
+    """Every source, with its open-call count and whether this profile uses it."""
+    off = set(
         session.scalars(
             select(ProfileExcludedSource.source_id).where(
                 ProfileExcludedSource.profile_id == profile_id
             )
         )
     )
-
-
-def list_funders(session: Session, *, profile_id: int) -> list[FunderRow]:
-    """Every source, with its open-call count and whether this profile uses it."""
-    off = _switched_off_ids(session, profile_id)
     open_counts = {
         source_id: n
         for source_id, n in session.execute(
@@ -941,72 +1115,56 @@ def list_funders(session: Session, *, profile_id: int) -> list[FunderRow]:
     ]
 
 
-def set_excluded_sources(
-    session: Session, *, profile_id: int, slugs: Iterable[str], ctx: FreshnessContext
+def set_funder_included(
+    session: Session, *, profile_id: int, slug: str, included: bool, ctx: FreshnessContext
 ) -> FunderChange:
-    """Make `slugs` exactly the sources switched off for this profile. Does not commit.
+    """Switch ONE funder on or off for one profile. Does not commit.
 
-    The caller holds the profile row lock (web/api/profiles.py::_profile_for_edit),
-    so two writers for one profile cannot interleave.
+    One funder per call, never the whole list: two browser tabs that each
+    switch a different funder must not undo each other. The caller holds the
+    profile row lock (web/api/profiles.py::_profile_for_edit), so two changes
+    to one profile run one after the other.
 
-    Switching a source off deletes this profile's PENDING jobs for it. A RUNNING
-    job is skipped by the worker (ranking/worker.py). Switching a source on
-    queues this profile's stale pairs for that source's open calls through the
-    nightly repair's freshness rule, so a pair whose ranking is still current is
-    not rated again. Rankings are never deleted.
+    Switching off deletes this profile's PENDING jobs for the source. That is
+    tidiness, not the guarantee: a job already claimed, or one that an
+    overlapping enqueue inserts a moment later, is skipped by the worker
+    (ranking/worker.py), which checks the switch at the start of a job and
+    again right before the paid model call. Switching on queues this profile's
+    stale pairs for the source's open calls through the nightly repair's
+    freshness rule, so a pair whose ranking is still current is not rated
+    again. Rankings are never deleted.
     """
-    by_slug = {slug: sid for slug, sid in session.execute(select(Source.slug, Source.id))}
-    wanted_slugs = set(slugs)
-    unknown = sorted(wanted_slugs - by_slug.keys())
-    if unknown:
-        raise UnknownFunderError(unknown)
-    slug_of = {sid: slug for slug, sid in by_slug.items()}
-    wanted = {by_slug[s] for s in wanted_slugs}
-    current = _switched_off_ids(session, profile_id)
-    off_ids = wanted - current
-    on_ids = current - wanted
+    source_id = session.scalar(select(Source.id).where(Source.slug == slug))
+    if source_id is None:
+        raise UnknownFunderError(slug)
+    row = session.get(ProfileExcludedSource, (profile_id, source_id))
 
-    if on_ids:
-        session.execute(
-            delete(ProfileExcludedSource)
-            .where(
-                ProfileExcludedSource.profile_id == profile_id,
-                ProfileExcludedSource.source_id.in_(on_ids),
-            )
-            .execution_options(synchronize_session=False)
-        )
-    for sid in sorted(off_ids):
-        session.add(ProfileExcludedSource(profile_id=profile_id, source_id=sid))
-    session.flush()
-
-    dropped = 0
-    if off_ids:
-        result = session.execute(
-            delete(RankingJob)
-            .where(
-                RankingJob.profile_id == profile_id,
-                RankingJob.status == RankingJobStatus.PENDING,
-                RankingJob.call_id.in_(select(Call.id).where(Call.source_id.in_(off_ids))),
-            )
-            .execution_options(synchronize_session=False)
-        )
-        dropped = cast("CursorResult[Any]", result).rowcount or 0
-
-    queued = 0
-    if on_ids:
+    if included:
+        if row is None:
+            return _NO_CHANGE
+        session.delete(row)
+        session.flush()
         call_ids = list(
-            session.scalars(select(Call.id).where(Call.source_id.in_(on_ids), _open()))
+            session.scalars(select(Call.id).where(Call.source_id == source_id, _open()))
         )
-        queued = enqueue_stale_pairs(
-            session, ctx=ctx, call_ids=call_ids, profile_ids=[profile_id]
-        )
+        queued = enqueue_stale_pairs(session, ctx=ctx, call_ids=call_ids, profile_ids=[profile_id])
+        return FunderChange(changed=True, dropped_jobs=0, queued_jobs=queued)
 
-    return FunderChange(
-        switched_off=tuple(sorted(slug_of[s] for s in off_ids)),
-        switched_on=tuple(sorted(slug_of[s] for s in on_ids)),
-        dropped_jobs=dropped,
-        queued_jobs=queued,
+    if row is not None:
+        return _NO_CHANGE
+    session.add(ProfileExcludedSource(profile_id=profile_id, source_id=source_id))
+    session.flush()
+    result = session.execute(
+        delete(RankingJob)
+        .where(
+            RankingJob.profile_id == profile_id,
+            RankingJob.status == RankingJobStatus.PENDING,
+            RankingJob.call_id.in_(select(Call.id).where(Call.source_id == source_id)),
+        )
+        .execution_options(synchronize_session=False)
     )
+    dropped = cast("CursorResult[Any]", result).rowcount or 0
+    return FunderChange(changed=True, dropped_jobs=dropped, queued_jobs=0)
 ```
 
 - [ ] **Step 4: Run them and the Task 1–2 tests**
@@ -1030,34 +1188,36 @@ Expected: `exit=1` (p2's pairs get queued). Restore with `cp`, confirm with `cmp
 
 ```bash
 cd $W && uv run ruff check src tests && uv run ruff format src/grant_lab/profiles/funders.py tests/test_profile_funders_change.py && uv run mypy
-cd $W && git add src/grant_lab/profiles/funders.py tests/test_profile_funders_change.py && git commit -m "feat(funders): switching a funder off drops its queued jobs; switching it on queues only the missing pairs
+cd $W && git add src/grant_lab/profiles/funders.py tests/test_profile_funders_change.py && git commit -m "feat(funders): switching one funder off drops its queued jobs; switching it on queues only the missing pairs
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
 
 ---
 
-### Task 4: `GET` and `PUT /api/profiles/{id}/funders`
+### Task 4: `GET /api/profiles/{id}/funders` and `PUT /api/profiles/{id}/funders/{slug}`
 
 **Files:**
 - Modify: `src/grant_lab/web/api/profiles.py`
-- Modify: `tests/architecture/app_routes.txt` (one line)
-- Modify: `tests/architecture/test_route_surface.py` (`_BASELINE_SIZE` 52 → 53, with a comment line)
+- Modify: `tests/architecture/app_routes.txt` (two lines)
+- Modify: `tests/architecture/test_route_surface.py` (`_BASELINE_SIZE` 52 → 54, with a comment line)
 - Modify: `tests/architecture/test_profile_access_single_source.py` (two delegation pins, written twice)
 - Test: `tests/test_api_profile_funders.py`
 
 **Interfaces:**
-- Consumes: `list_funders`, `set_excluded_sources`, `UnknownFunderError` (Task 3);
+- Consumes: `list_funders`, `set_funder_included`, `UnknownFunderError` (Task 3);
   `FreshnessContext.from_settings(settings)`.
 - Produces (OpenAPI schemas the frontend task uses): `FunderOut {slug, name, open_calls, included}`,
-  `FundersOut {funders: FunderOut[]}`, `FundersIn {excluded: string[]}`.
+  `FundersOut {funders: FunderOut[]}`, `FunderIn {included: boolean}`. The `PUT` answers the whole
+  `FundersOut` list, so the card can replace its cache with what the server now holds.
 
 - [ ] **Step 1: Write the failing tests**
 
 Create `tests/test_api_profile_funders.py`:
 
 ```python
-"""GET and PUT /api/profiles/{id}/funders: owner-only, refuses unknown slugs."""
+"""GET /api/profiles/{id}/funders and PUT /api/profiles/{id}/funders/{slug}:
+owner-only, one funder per request, refuses unknown slugs."""
 
 from __future__ import annotations
 
@@ -1075,7 +1235,8 @@ from grant_lab.db.models import (
 )
 from tests.freshness_helpers import enqueue_job, make_call
 
-PATH = "/api/profiles/{}/funders"
+LIST = "/api/profiles/{}/funders"
+ONE = "/api/profiles/{}/funders/{}"
 
 
 def _app(monkeypatch, pg_url, make_app):
@@ -1130,7 +1291,7 @@ def test_the_owner_lists_funders_all_on(
     monkeypatch, pg_url, pg_session_factory, make_app, test_client_factory, world
 ):
     app = _app(monkeypatch, pg_url, make_app)
-    r = _client(app, test_client_factory, world["owner"]).get(PATH.format(world["pid"]))
+    r = _client(app, test_client_factory, world["owner"]).get(LIST.format(world["pid"]))
     assert r.status_code == 200, r.text
     assert [(f["slug"], f["included"]) for f in r.json()["funders"]] == [
         ("eu_portal", True),
@@ -1148,16 +1309,33 @@ def test_the_owner_switches_one_off_and_its_queued_job_goes(
     app = _app(monkeypatch, pg_url, make_app)
     client = _client(app, test_client_factory, world["owner"])
 
-    r = client.put(PATH.format(world["pid"]), json={"excluded": ["vinnova"]})
+    r = client.put(ONE.format(world["pid"], "vinnova"), json={"included": False})
 
     assert r.status_code == 200, r.text
     assert {f["slug"]: f["included"] for f in r.json()["funders"]} == {
         "eu_portal": True,
         "vinnova": False,
     }
-    assert client.get(PATH.format(world["pid"])).json() == r.json()
+    assert client.get(LIST.format(world["pid"])).json() == r.json()
     with pg_session_factory() as s:
         assert s.get(RankingJob, job_id) is None
+
+
+def test_two_tabs_that_each_switch_a_different_funder_both_stick(
+    monkeypatch, pg_url, pg_session_factory, make_app, test_client_factory, world
+):
+    """Plan review 2026-12-04, P2: with a whole-list body, the second tab (which
+    still saw Vinnova on) switched Vinnova back on. One funder per request
+    cannot do that."""
+    app = _app(monkeypatch, pg_url, make_app)
+    tab_1 = _client(app, test_client_factory, world["owner"])
+    tab_2 = _client(app, test_client_factory, world["owner"])
+
+    assert tab_1.put(ONE.format(world["pid"], "vinnova"), json={"included": False}).is_success
+    assert tab_2.put(ONE.format(world["pid"], "eu_portal"), json={"included": False}).is_success
+
+    funders = tab_1.get(LIST.format(world["pid"])).json()["funders"]
+    assert {f["slug"]: f["included"] for f in funders} == {"eu_portal": False, "vinnova": False}
 
 
 def test_an_unknown_funder_is_refused_and_nothing_is_written(
@@ -1165,9 +1343,9 @@ def test_an_unknown_funder_is_refused_and_nothing_is_written(
 ):
     app = _app(monkeypatch, pg_url, make_app)
     r = _client(app, test_client_factory, world["owner"]).put(
-        PATH.format(world["pid"]), json={"excluded": ["vinnova", "nope"]}
+        ONE.format(world["pid"], "nope"), json={"included": False}
     )
-    assert r.status_code == 400
+    assert r.status_code == 404
     assert "unknown funder" in r.text
     with pg_session_factory() as s:
         assert s.scalars(select(ProfileExcludedSource)).all() == []
@@ -1179,14 +1357,15 @@ def test_only_the_owner_or_an_admin_may_read_or_set_funders(
 ):
     app = _app(monkeypatch, pg_url, make_app)
     client = _client(app, test_client_factory, world[who])
-    assert client.get(PATH.format(world["pid"])).status_code == status
-    assert client.put(PATH.format(world["pid"]), json={"excluded": []}).status_code == status
+    assert client.get(LIST.format(world["pid"])).status_code == status
+    put = client.put(ONE.format(world["pid"], "vinnova"), json={"included": False})
+    assert put.status_code == status
 ```
 
 - [ ] **Step 2: Run them and see them fail**
 
 Run: `cd $W && uv run pytest tests/test_api_profile_funders.py -q`
-Expected: the owner, unknown-funder and admin tests fail with 404 or 405 (no route). The viewer (403
+Expected: the owner, two-tabs, unknown-funder and admin tests fail with 404 or 405 (no route). The viewer (403
 expected) and stranger (404 expected) cases may already fail or pass by accident; they must all pass after
 Step 3.
 
@@ -1195,7 +1374,7 @@ Step 3.
 In `src/grant_lab/web/api/profiles.py`:
 
 1. Add `import logging` and `from dataclasses import asdict` to the standard-library imports, and
-   `from grant_lab.profiles.funders import UnknownFunderError, list_funders, set_excluded_sources` and
+   `from grant_lab.profiles.funders import UnknownFunderError, list_funders, set_funder_included` and
    `from grant_lab.ranking.freshness import FreshnessContext` to the `grant_lab` imports. After
    `router = APIRouter()`, add `_logger = logging.getLogger(__name__)`.
 2. In the `_profile_for_edit` comment's route list, add these two lines after the
@@ -1204,8 +1383,8 @@ In `src/grant_lab/web/api/profiles.py`:
    those are reads":
 
 ```
-    #   GET  /profiles/{id}/funders     list_profile_funders        <- READ
-    #   PUT  /profiles/{id}/funders     set_profile_funders
+    #   GET  /profiles/{id}/funders         list_profile_funders    <- READ
+    #   PUT  /profiles/{id}/funders/{slug}  set_profile_funder
 ```
 
 3. Directly after `set_profile_visibility`, add:
@@ -1222,11 +1401,8 @@ class FundersOut(BaseModel):
     funders: list[FunderOut]
 
 
-class FundersIn(BaseModel):
-    excluded: list[str] = Field(
-        max_length=100,
-        description="Slugs of the funders to switch OFF. Every funder not listed is on.",
-    )
+class FunderIn(BaseModel):
+    included: bool = Field(description="True: match this profile against the funder's calls.")
 
 
 @router.get("/profiles/{profile_id}/funders", response_model=FundersOut)
@@ -1242,34 +1418,38 @@ def list_profile_funders(
     return FundersOut(funders=[FunderOut(**asdict(r)) for r in rows])
 
 
-@router.put("/profiles/{profile_id}/funders", response_model=FundersOut)
-def set_profile_funders(
+@router.put("/profiles/{profile_id}/funders/{slug}", response_model=FundersOut)
+def set_profile_funder(
     request: Request,
     profile_id: int,
-    body: FundersIn,
+    slug: str,
+    body: FunderIn,
     user: User = Depends(get_current_user),  # noqa: B008
 ):
-    """Per-user keys spec, Part 2 "Funder choice". `excluded` is the whole list
-    of switched-off funders, not a delta."""
+    """Per-user keys spec, Part 2 "Funder choice". ONE funder per request, so
+    two tabs that each switch a different funder cannot undo each other. The
+    profile row lock taken by _profile_for_edit runs two requests for one
+    profile one after the other."""
     sf = request.app.state.session_factory
     ctx = FreshnessContext.from_settings(request.app.state.settings)
     with sf() as session:
         _profile_for_edit(session, profile_id=profile_id, user=user)
         try:
-            change = set_excluded_sources(
-                session, profile_id=profile_id, slugs=body.excluded, ctx=ctx
+            change = set_funder_included(
+                session, profile_id=profile_id, slug=slug, included=body.included, ctx=ctx
             )
         except UnknownFunderError:
-            raise HTTPException(status_code=400, detail="unknown funder") from None
+            raise HTTPException(status_code=404, detail="unknown funder") from None
         rows = list_funders(session, profile_id=profile_id)
         session.commit()
     _logger.info(
-        "profile.funders_changed",
+        "profile.funder_changed",
         extra={
-            "event": "profile_funders_changed",
+            "event": "profile_funder_changed",
             "profile_id": profile_id,
-            "switched_off": list(change.switched_off),
-            "switched_on": list(change.switched_on),
+            "slug": slug,
+            "included": body.included,
+            "changed": change.changed,
             "dropped_jobs": change.dropped_jobs,
             "queued_jobs": change.queued_jobs,
         },
@@ -1277,17 +1457,22 @@ def set_profile_funders(
     return FundersOut(funders=[FunderOut(**asdict(r)) for r in rows])
 ```
 
+The gate runs before the slug lookup, so a stranger gets the gate's 404 whatever the slug, and the
+"unknown funder" 404 says nothing to someone who cannot see the profile. `slug` reaches the log only after
+it matched a real source.
+
 - [ ] **Step 4: Update the three architecture pins**
 
-1. `tests/architecture/app_routes.txt`: add `/api/profiles/{profile_id}/funders` on its own line directly
-   after `/api/profiles/{profile_id}`.
+1. `tests/architecture/app_routes.txt`: add `/api/profiles/{profile_id}/funders` and
+   `/api/profiles/{profile_id}/funders/{slug}`, each on its own line, directly after
+   `/api/profiles/{profile_id}` (the file is sorted; both sort before `/owner`).
 2. `tests/architecture/test_route_surface.py`: add the comment line
-   `# 2026-12-04, per-user keys slice 2: 52 -> 53 (+/api/profiles/{profile_id}/funders).` under the
-   slice 1 line, and set `_BASELINE_SIZE = 53`.
+   `# 2026-12-04, per-user keys slice 2: 52 -> 54 (+/api/profiles/{profile_id}/funders, +…/funders/{slug}).`
+   under the slice 1 line, and set `_BASELINE_SIZE = 54`.
 3. `tests/architecture/test_profile_access_single_source.py`: in the dict that already holds
    `"web/api/profiles.py::set_profile_visibility": "_profile_for_edit"`, add
    `"web/api/profiles.py::list_profile_funders": "_profile_for_edit"` and
-   `"web/api/profiles.py::set_profile_funders": "_profile_for_edit"`; add both keys to
+   `"web/api/profiles.py::set_profile_funder": "_profile_for_edit"`; add both keys to
    `EXPECTED_DELEGATION_PINS` too. (The file pins every entry twice on purpose; change both places in this
    one diff.)
 
@@ -1297,12 +1482,12 @@ def set_profile_funders(
 cd $W && uv run pytest tests/test_api_profile_funders.py tests/architecture tests/test_profile_access.py tests/test_api_key_never_leaks.py -n 4 --dist loadfile -q
 ```
 
-Expected: all pass, 6 of them new (3 plain tests + 3 parametrized cases).
+Expected: all pass, 7 of them new (4 plain tests + 3 parametrized cases).
 
 - [ ] **Step 6: Prove the owner gate bites**
 
 Back up `src/grant_lab/web/api/profiles.py` with `cp`, delete the `_profile_for_edit(…)` line in
-`set_profile_funders`, run
+`set_profile_funder`, run
 `cd $W && PYTHONDONTWRITEBYTECODE=1 uv run pytest tests/test_api_profile_funders.py -q; echo "exit=$?"`.
 Expected: `exit=1` (the viewer and the stranger get 200). Restore with `cp`, confirm with `cmp`, rerun:
 `exit=0`.
@@ -1311,25 +1496,27 @@ Expected: `exit=1` (the viewer and the stranger get 200). Restore with `cp`, con
 
 ```bash
 cd $W && uv run ruff check src tests && uv run ruff format src/grant_lab/web/api/profiles.py tests/test_api_profile_funders.py && uv run mypy
-cd $W && git add src/grant_lab/web/api/profiles.py tests/architecture/app_routes.txt tests/architecture/test_route_surface.py tests/architecture/test_profile_access_single_source.py tests/test_api_profile_funders.py && git commit -m "feat(funders): owners read and set a profile's funders at /api/profiles/{id}/funders
+cd $W && git add src/grant_lab/web/api/profiles.py tests/architecture/app_routes.txt tests/architecture/test_route_surface.py tests/architecture/test_profile_access_single_source.py tests/test_api_profile_funders.py && git commit -m "feat(funders): owners read a profile's funders and switch one at a time at /api/profiles/{id}/funders
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
 
 ---
 
-### Task 5: The inbox, the archive and the digest hide switched-off funders
+### Task 5: The inbox, the archive, the scoring banner and the digest skip switched-off funders
 
 **Files:**
-- Modify: `src/grant_lab/web/dashboard.py` (`_base_call_filters`)
+- Modify: `src/grant_lab/web/dashboard.py` (`_base_call_filters`, `_ranking_counts`)
 - Modify: `src/grant_lab/digest/assemble.py` (`assemble_for_user`, the per-profile `excl_clause`)
 - Test: `tests/test_funder_choice_read_surfaces.py`
 
 **Interfaces:**
-- Consumes: `switched_off_for` (Task 1), `set_excluded_sources` (Task 3).
+- Consumes: `switched_off_for` (Task 1), `set_funder_included` (Task 3).
 
 `_base_call_filters` is the one filter definition shared by the list, its badges and the rail counts, so
-one change there keeps all three in step.
+one change there keeps all three in step. The scoring banner ("Scoring N calls…", "N calls couldn't be
+scored") is the one count that does NOT go through it: `_ranking_counts` counts `ranking_jobs` directly,
+so it needs its own filter (plan review 2026-12-04).
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -1337,7 +1524,8 @@ Create `tests/test_funder_choice_read_surfaces.py`:
 
 ```python
 """Spec Part 2 "Funder choice": the calls list hides a switched-off funder's calls
-for that profile (inbox and archive); Saved keeps them; the digest skips them."""
+for that profile (inbox and archive); Saved keeps them; the scoring banner and
+the digest skip them."""
 
 from __future__ import annotations
 
@@ -1345,11 +1533,17 @@ from datetime import UTC, datetime
 
 import pytest
 
-from grant_lab.db.models import CallDecision, CallRanking, Subscription
+from grant_lab.db.models import (
+    CallDecision,
+    CallRanking,
+    RankingJob,
+    RankingJobStatus,
+    Subscription,
+)
 from grant_lab.digest.assemble import assemble_for_user
-from grant_lab.profiles.funders import set_excluded_sources
+from grant_lab.profiles.funders import set_funder_included
 from grant_lab.web.dashboard import build_dashboard_view, count_decision_views
-from tests.freshness_helpers import ctx_for, make_call, make_profile
+from tests.freshness_helpers import ctx_for, enqueue_job, make_call, make_profile
 
 
 @pytest.fixture()
@@ -1358,8 +1552,12 @@ def session(pg_session_factory):
         yield s
 
 
-def _ids(session, *, user_id: int, profile_id: int, view: str) -> set[int]:
-    dash = build_dashboard_view(
+def _switch_off(session, profile, slug: str) -> None:
+    set_funder_included(session, profile_id=profile.id, slug=slug, included=False, ctx=ctx_for())
+
+
+def _dash(session, *, user_id: int, profile_id: int, view: str = "inbox"):
+    return build_dashboard_view(
         session,
         user_id=user_id,
         source=None,
@@ -1370,6 +1568,10 @@ def _ids(session, *, user_id: int, profile_id: int, view: str) -> set[int]:
         show_closed=False,
         view=view,
     )
+
+
+def _ids(session, *, user_id: int, profile_id: int, view: str) -> set[int]:
+    dash = _dash(session, user_id=user_id, profile_id=profile_id, view=view)
     return {call.id for call, _r, _n in dash.calls}
 
 
@@ -1399,7 +1601,7 @@ def test_inbox_and_archive_hide_a_switched_off_funder_and_saved_keeps_it(session
     # Control first: before the switch the inbox shows both funders.
     assert _ids(session, user_id=uid, profile_id=p.id, view="inbox") == {v.id, e.id}
 
-    set_excluded_sources(session, profile_id=p.id, slugs=["vinnova"], ctx=ctx_for())
+    _switch_off(session, p, "vinnova")
 
     assert _ids(session, user_id=uid, profile_id=p.id, view="inbox") == {e.id}
     assert _ids(session, user_id=uid, profile_id=p.id, view="archive") == {e.id}
@@ -1413,8 +1615,28 @@ def test_a_switch_on_one_profile_does_not_hide_calls_on_another(session):
     p1 = make_profile(session)
     p2 = make_profile(session)
     v = make_call(session, source_slug="vinnova")
-    set_excluded_sources(session, profile_id=p1.id, slugs=["vinnova"], ctx=ctx_for())
+    _switch_off(session, p1, "vinnova")
     assert _ids(session, user_id=p2.created_by, profile_id=p2.id, view="inbox") == {v.id}
+
+
+def test_the_scoring_banner_does_not_count_a_switched_off_funder(session):
+    """Plan review 2026-12-04: an empty inbox must not say "Scoring 1 call" or
+    "1 call couldn't be scored" about calls it hides."""
+    p = make_profile(session)
+    uid = p.created_by
+    v_failed = make_call(session, source_slug="vinnova")
+    v_running = make_call(session, source_slug="vinnova")
+    failed = session.get(RankingJob, enqueue_job(session, call_id=v_failed.id, profile_id=p.id))
+    failed.status = RankingJobStatus.FAILED
+    running = session.get(RankingJob, enqueue_job(session, call_id=v_running.id, profile_id=p.id))
+    running.status = RankingJobStatus.RUNNING
+    session.flush()
+    # Control first: before the switch the banner counts both.
+    assert _dash(session, user_id=uid, profile_id=p.id).ranking == {"pending": 1, "failed": 1}
+
+    _switch_off(session, p, "vinnova")
+
+    assert _dash(session, user_id=uid, profile_id=p.id).ranking == {"pending": 0, "failed": 0}
 
 
 def test_the_digest_skips_a_switched_off_funder(session):
@@ -1431,7 +1653,7 @@ def test_the_digest_skips_a_switched_off_funder(session):
     assert before is not None
     assert {x.call_id for x in before.sections[0].entries} == {v.id, e.id}
 
-    set_excluded_sources(session, profile_id=p.id, slugs=["vinnova"], ctx=ctx_for())
+    _switch_off(session, p, "vinnova")
 
     after = assemble_for_user(session, user_id=uid, now=now)
     assert after is not None
@@ -1441,8 +1663,9 @@ def test_the_digest_skips_a_switched_off_funder(session):
 - [ ] **Step 2: Run them and see them fail**
 
 Run: `cd $W && uv run pytest tests/test_funder_choice_read_surfaces.py -q`
-Expected: the first and third tests fail after the switch (the Vinnova call is still listed and still in
-the digest). The second test passes already; it guards against a filter that ignores the profile.
+Expected: the first, third and fourth tests fail after the switch (the Vinnova call is still listed,
+still counted by the banner, and still in the digest). The second test passes already; it guards against a
+filter that ignores the profile.
 
 - [ ] **Step 3: Filter the inbox and the archive**
 
@@ -1461,7 +1684,25 @@ imports. In `_base_call_filters`, directly before `if source_id is not None:`, i
 Add one sentence to the docstring: "A source switched off for the profile is hidden from inbox and
 archive (profiles/funders.py)."
 
-- [ ] **Step 4: Filter the digest**
+- [ ] **Step 4: Filter the scoring banner**
+
+In `_ranking_counts` in `src/grant_lab/web/dashboard.py`:
+
+1. In the `pending` query, add `.join(Call, Call.id == RankingJob.call_id)` after
+   `.select_from(RankingJob)`, and add `~switched_off_for(profile_id),` as the last argument of its
+   `.where(…)`.
+2. In the `failed` query (it already joins `Call`), add `~switched_off_for(profile_id),` as the last argument
+   of its `.where(…)`.
+3. Add one paragraph to the docstring:
+
+```
+    Funder choice (per-user keys spec, Part 2): both numbers skip calls from a
+    source switched off for this profile. The feed hides those calls, so a
+    banner that counted them would say "1 call couldn't be scored" over an
+    empty inbox. A RUNNING job for such a call is skipped by the worker anyway.
+```
+
+- [ ] **Step 5: Filter the digest**
 
 In `src/grant_lab/digest/assemble.py`, add `and_` to the `from sqlalchemy import …` line and
 `from grant_lab.profiles.funders import switched_off_for` to the imports. In `assemble_for_user`, directly
@@ -1473,26 +1714,32 @@ after the statement that builds `excl_clause`, add:
         excl_clause = and_(excl_clause, ~switched_off_for(profile.id))
 ```
 
-- [ ] **Step 5: Run the tests and the suites around them**
+- [ ] **Step 6: Run the tests and the suites around them**
 
 ```bash
 cd $W && uv run pytest tests/test_funder_choice_read_surfaces.py tests/test_dashboard_readmodel.py tests/test_digest_assemble.py tests/web tests/test_profile_access.py tests/architecture -n 4 --dist loadfile -q
 ```
 
-Expected: all pass, 3 of them new. `tests/web/test_calls_list_query_count.py` must stay green; the new
+Expected: all pass, 4 of them new. `tests/web/test_calls_list_query_count.py` must stay green; the new
 predicate is a correlated `EXISTS` inside the same statement, not an extra query.
 
-- [ ] **Step 6: Prove the Saved exemption is tested**
+- [ ] **Step 7: Prove the Saved exemption and the banner filter are tested**
 
-Back up `src/grant_lab/web/dashboard.py` with `cp`, change `view in ("inbox", "archive")` to `True`, run
-`cd $W && PYTHONDONTWRITEBYTECODE=1 uv run pytest tests/test_funder_choice_read_surfaces.py -q; echo "exit=$?"`.
-Expected: `exit=1`. Restore with `cp`, confirm with `cmp`, rerun: `exit=0`.
+Two mutants, one at a time. Each time: back up `src/grant_lab/web/dashboard.py` with `cp`, make the change,
+run `cd $W && PYTHONDONTWRITEBYTECODE=1 uv run pytest tests/test_funder_choice_read_surfaces.py -q; echo "exit=$?"`,
+expect `exit=1`, restore with `cp`, confirm with `cmp`.
 
-- [ ] **Step 7: Commit**
+1. Change `view in ("inbox", "archive")` to `True` (Saved loses the switched-off call).
+2. Delete the `~switched_off_for(profile_id),` line from the `failed` query in `_ranking_counts` (the banner
+   says 1 failed).
+
+Rerun after both restores: `exit=0`.
+
+- [ ] **Step 8: Commit**
 
 ```bash
 cd $W && uv run ruff check src tests && uv run ruff format src/grant_lab/web/dashboard.py src/grant_lab/digest/assemble.py tests/test_funder_choice_read_surfaces.py && uv run mypy
-cd $W && git add src/grant_lab/web/dashboard.py src/grant_lab/digest/assemble.py tests/test_funder_choice_read_surfaces.py && git commit -m "feat(funders): the inbox, archive and digest hide calls from a switched-off funder; Saved keeps them
+cd $W && git add src/grant_lab/web/dashboard.py src/grant_lab/digest/assemble.py tests/test_funder_choice_read_surfaces.py && git commit -m "feat(funders): the inbox, archive, scoring banner and digest skip a switched-off funder; Saved keeps its calls
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -1509,9 +1756,16 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 - Test: `frontend/src/routes/ProfileFundersCard.test.tsx`
 
 **Interfaces:**
-- Consumes: `GET`/`PUT /api/profiles/{profile_id}/funders`, schemas `FunderOut`, `FundersOut`, `FundersIn`
-  (Task 4).
-- Produces: `useProfileFunders(id)`, `useSetProfileFunders(id)`, `<ProfileFundersCard profileId />`.
+- Consumes: `GET /api/profiles/{profile_id}/funders`, `PUT /api/profiles/{profile_id}/funders/{slug}`,
+  schemas `FunderOut`, `FundersOut`, `FunderIn` (Task 4). The decision-counts cache key
+  `["decision-counts", profileId, filters]` (`decisionCountsKey` in `frontend/src/api/decisions.ts`).
+- Produces: `useProfileFunders(id)`, `useSetProfileFunder(id)`, `<ProfileFundersCard profileId />`.
+
+A saved switch changes three things the user can see for this profile: the feed and its scoring banner
+(both from `GET /api/calls`, cache prefix `["calls"]`) and the rail's inbox count
+(`["decision-counts", id, …]`). The hook refreshes all three. It does not call `invalidateDecisions`: that
+helper is for triage decisions and also refreshes call pages and board queues, which a funder switch does
+not change.
 
 - [ ] **Step 1: Regenerate the API types**
 
@@ -1519,7 +1773,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 cd $W && . "$HOME/.nvm/nvm.sh" && nvm use 22 >/dev/null && EMBEDDING_MODEL=bge-m3 bash scripts/gen_openapi_types.sh && git diff --stat frontend/src/api/schema.gen.ts
 ```
 
-Expected: `schema.gen.ts` gains the `/api/profiles/{profile_id}/funders` path and the three schemas.
+Expected: `schema.gen.ts` gains the two paths and the three schemas.
 (`EMBEDDING_MODEL=bge-m3` keeps a warning line out of stdout; see the script's own notes.)
 
 - [ ] **Step 2: Write the failing test**
@@ -1541,7 +1795,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-const PATH = "/api/profiles/{profile_id}/funders";
+const ONE = "/api/profiles/{profile_id}/funders/{slug}";
 const EU = { slug: "eu_portal", name: "EU Funding & Tenders Portal", open_calls: 442, included: true };
 const VINNOVA = { slug: "vinnova", name: "Vinnova", open_calls: 1, included: true };
 
@@ -1552,14 +1806,15 @@ function renderCard(getResult: unknown, putResult?: unknown) {
     .mockResolvedValue(
       (putResult ?? { data: { funders: [EU, { ...VINNOVA, included: false }] }, error: undefined }) as never,
     );
+  const qc = new QueryClient();
   render(
     <MantineProvider theme={theme} defaultColorScheme="dark">
-      <QueryClientProvider client={new QueryClient()}>
+      <QueryClientProvider client={qc}>
         <ProfileFundersCard profileId={5} />
       </QueryClientProvider>
     </MantineProvider>,
   );
-  return put;
+  return { put, qc };
 }
 
 it("lists every funder with its open calls, switched on", async () => {
@@ -1570,30 +1825,39 @@ it("lists every funder with its open calls, switched on", async () => {
   expect(screen.getByRole("checkbox", { name: /Vinnova \(1 open call\)/ })).toBeChecked();
 });
 
-it("switching one off sends the whole switched-off list", async () => {
-  const put = renderCard({ data: { funders: [EU, VINNOVA] }, error: undefined });
+it("switching one off sends only that funder", async () => {
+  const { put } = renderCard({ data: { funders: [EU, VINNOVA] }, error: undefined });
   await userEvent.click(await screen.findByRole("checkbox", { name: /Vinnova/ }));
   await waitFor(() =>
-    expect(put).toHaveBeenCalledWith(PATH, {
-      params: { path: { profile_id: 5 } },
-      body: { excluded: ["vinnova"] },
+    expect(put).toHaveBeenCalledWith(ONE, {
+      params: { path: { profile_id: 5, slug: "vinnova" } },
+      body: { included: false },
     }),
   );
   await waitFor(() => expect(screen.getByRole("checkbox", { name: /Vinnova/ })).not.toBeChecked());
 });
 
-it("switching one back on keeps the others as they were", async () => {
-  const put = renderCard(
+it("switching one back on sends only that funder", async () => {
+  const { put } = renderCard(
     { data: { funders: [{ ...EU, included: false }, { ...VINNOVA, included: false }] }, error: undefined },
     { data: { funders: [{ ...EU, included: false }, VINNOVA] }, error: undefined },
   );
   await userEvent.click(await screen.findByRole("checkbox", { name: /Vinnova/ }));
   await waitFor(() =>
-    expect(put).toHaveBeenCalledWith(PATH, {
-      params: { path: { profile_id: 5 } },
-      body: { excluded: ["eu_portal"] },
+    expect(put).toHaveBeenCalledWith(ONE, {
+      params: { path: { profile_id: 5, slug: "vinnova" } },
+      body: { included: true },
     }),
   );
+});
+
+it("a saved switch refreshes this profile's inbox counts and no other profile's", async () => {
+  const { qc } = renderCard({ data: { funders: [EU, VINNOVA] }, error: undefined });
+  qc.setQueryData(["decision-counts", 5, {}], { inbox: 3 });
+  qc.setQueryData(["decision-counts", 6, {}], { inbox: 3 });
+  await userEvent.click(await screen.findByRole("checkbox", { name: /Vinnova/ }));
+  await waitFor(() => expect(qc.getQueryState(["decision-counts", 5, {}])?.isInvalidated).toBe(true));
+  expect(qc.getQueryState(["decision-counts", 6, {}])?.isInvalidated).toBe(false);
 });
 
 it("says so when the funders cannot be loaded", async () => {
@@ -1604,7 +1868,7 @@ it("says so when the funders cannot be loaded", async () => {
 it("shows the server's refusal when a change is not saved", async () => {
   renderCard(
     { data: { funders: [EU, VINNOVA] }, error: undefined },
-    { error: { error: { code: "bad_request", message: "unknown funder" } } },
+    { error: { error: { code: "not_found", message: "unknown funder" } } },
   );
   await userEvent.click(await screen.findByRole("checkbox", { name: /Vinnova/ }));
   expect(await screen.findByRole("alert")).toHaveTextContent("unknown funder");
@@ -1634,24 +1898,31 @@ export function useProfileFunders(id: number) {
   });
 }
 
-export function useSetProfileFunders(id: number) {
+// ONE funder per request, never the whole list: a whole list built from this
+// tab's cache would undo a switch made in another tab (plan review 2026-12-04).
+export function useSetProfileFunder(id: number) {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: async (excluded: string[]) =>
+    mutationFn: async ({ slug, included }: { slug: string; included: boolean }) =>
       unwrap(
-        await api.PUT("/api/profiles/{profile_id}/funders", {
-          params: { path: { profile_id: id } },
-          body: { excluded },
+        await api.PUT("/api/profiles/{profile_id}/funders/{slug}", {
+          params: { path: { profile_id: id, slug } },
+          body: { included },
         }),
       ),
     onSuccess: (data) => {
       qc.setQueryData(["profile-funders", id], data);
-      // The profile's calls list changes with its funders.
+      // What a switch changes for this profile: its feed and scoring banner
+      // (GET /api/calls) and its rail counts. Prefix match on the counts key,
+      // which is ["decision-counts", id, filters] (api/decisions.ts).
       qc.invalidateQueries({ queryKey: ["calls"] });
+      qc.invalidateQueries({ queryKey: ["decision-counts", id] });
     },
   });
 }
 ```
+
+(`profiles.ts` already imports `useMutation`, `useQuery`, `useQueryClient` and `components`.)
 
 - [ ] **Step 5: Add the card and mount it**
 
@@ -1661,7 +1932,7 @@ Create `frontend/src/routes/ProfileFundersCard.tsx`:
 import { Card, Checkbox, Stack, Text, Title } from "@mantine/core";
 
 import { apiErrorMessage } from "../api/client";
-import { useProfileFunders, useSetProfileFunders } from "../api/profiles";
+import { useProfileFunders, useSetProfileFunder } from "../api/profiles";
 
 function openCalls(n: number) {
   return `${n} open call${n === 1 ? "" : "s"}`;
@@ -1670,20 +1941,12 @@ function openCalls(n: number) {
 /** "Funders to match" — the owner's funder switches for one profile.
  *
  *  Mounted only when the detail payload says `can_edit`, like the sharing card;
- *  the endpoints behind it answer 403 to anyone else. Each click sends the
- *  WHOLE switched-off list, not a delta, so two quick clicks cannot leave the
- *  server with a list neither click asked for. */
+ *  the endpoints behind it answer 403 to anyone else. Each click sends ONE
+ *  funder and its new state, so two tabs cannot undo each other's switches. */
 export function ProfileFundersCard({ profileId }: { profileId: number }) {
   const funders = useProfileFunders(profileId);
-  const setFunders = useSetProfileFunders(profileId);
+  const setFunder = useSetProfileFunder(profileId);
   const rows = funders.data?.funders ?? [];
-
-  const toggle = (slug: string, on: boolean) => {
-    const excluded = rows
-      .filter((f) => (f.slug === slug ? !on : !f.included))
-      .map((f) => f.slug);
-    setFunders.mutate(excluded);
-  };
 
   return (
     <Card withBorder radius="md" p="md" bg="var(--app-sidebar)" mb="md">
@@ -1707,15 +1970,15 @@ export function ProfileFundersCard({ profileId }: { profileId: number }) {
               key={f.slug}
               label={`${f.name} (${openCalls(f.open_calls)})`}
               checked={f.included}
-              disabled={setFunders.isPending}
-              onChange={(e) => toggle(f.slug, e.currentTarget.checked)}
+              disabled={setFunder.isPending}
+              onChange={(e) => setFunder.mutate({ slug: f.slug, included: e.currentTarget.checked })}
             />
           ))}
         </Stack>
       )}
-      {setFunders.isError && (
+      {setFunder.isError && (
         <Text size="sm" c="red" role="alert" mt="xs">
-          {apiErrorMessage(setFunders.error, "Couldn't save the funders. Please try again.")}
+          {apiErrorMessage(setFunder.error, "Couldn't save the funders. Please try again.")}
         </Text>
       )}
     </Card>
@@ -1738,23 +2001,28 @@ cd $W && pnpm -C frontend exec vitest run src/routes/ProfileFundersCard.test.tsx
 cd $W && pnpm -C frontend exec tsc --noEmit -p . && pnpm -C frontend run lint
 ```
 
-Expected: 5 new tests pass, the ProfileDetail tests still pass, `tsc` 0 errors, lint clean. If a
+Expected: 6 new tests pass, the ProfileDetail tests still pass, `tsc` 0 errors, lint clean. If a
 ProfileDetail test now fails because its `GET` mock answers every path with the profile payload, make that
 mock answer `/api/profiles/{profile_id}/funders` with `{ data: { funders: [] }, error: undefined }`. Do not
 weaken its assertions.
 
-- [ ] **Step 7: Prove the "whole list" test bites**
+- [ ] **Step 7: Prove the two new rules bite**
 
-Back up `frontend/src/routes/ProfileFundersCard.tsx` with `cp`, change the filter to
-`.filter((f) => f.slug === slug && !on)` (a delta, not the whole list), run
-`cd $W && pnpm -C frontend exec vitest run src/routes/ProfileFundersCard.test.tsx; echo "exit=$?"`.
-Expected: `exit=1` (the switch-back-on test wants `["eu_portal"]`). Restore with `cp`, confirm with `cmp`,
-rerun: `exit=0`.
+Two mutants, one at a time. Each time: back up the file with `cp`, make the change, run
+`cd $W && pnpm -C frontend exec vitest run src/routes/ProfileFundersCard.test.tsx; echo "exit=$?"`, expect
+`exit=1`, restore with `cp`, confirm with `cmp`.
+
+1. In `frontend/src/api/profiles.ts`, delete the line
+   `qc.invalidateQueries({ queryKey: ["decision-counts", id] });` (the counts test fails).
+2. In `frontend/src/routes/ProfileFundersCard.tsx`, change `slug: f.slug` to `slug: rows[0].slug` (the
+   "only that funder" tests fail: they get `eu_portal`).
+
+Rerun after both restores: `exit=0`.
 
 - [ ] **Step 8: Commit**
 
 ```bash
-cd $W && git add frontend/src/api/schema.gen.ts frontend/src/api/profiles.ts frontend/src/routes/ProfileFundersCard.tsx frontend/src/routes/ProfileFundersCard.test.tsx frontend/src/routes/ProfileDetail.tsx && git commit -m "feat(funders): a Funders to match card on the profile page lets the owner switch funders off and on
+cd $W && git add frontend/src/api/schema.gen.ts frontend/src/api/profiles.ts frontend/src/routes/ProfileFundersCard.tsx frontend/src/routes/ProfileFundersCard.test.tsx frontend/src/routes/ProfileDetail.tsx && git commit -m "feat(funders): a Funders to match card on the profile page switches one funder at a time
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -1773,8 +2041,8 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 cd $W && uv run pytest -n 16 --dist loadfile -q 2>&1 | tail -3 ; echo "exit=${PIPESTATUS[0]}"
 ```
 
-Expected: `exit=0`, `0 skipped`, `0 xfailed`, and the pass count = Task 0's count **+ 25** (Task 1: 4,
-Task 2: 6, Task 3: 6, Task 4: 6, Task 5: 3). If the delta differs, count the new tests with
+Expected: `exit=0`, `0 skipped`, `0 xfailed`, and the pass count = Task 0's count **+ 29** (Task 1: 4,
+Task 2: 8, Task 3: 6, Task 4: 7, Task 5: 4). The frontend count is Task 0's **+ 6**. If the delta differs, count the new tests with
 `uv run pytest --collect-only -q tests/test_profile_funders_rule.py tests/test_ranking_funder_choice.py tests/test_profile_funders_change.py tests/test_api_profile_funders.py tests/test_funder_choice_read_surfaces.py | tail -1`
 and explain the difference; never adjust the number to fit.
 
@@ -1797,9 +2065,9 @@ and the README warns CI measures lower. If a floor fails, add tests for the unco
 
 - [ ] **Step 4: Hand back to the user**
 
-Report in plain words: what was built, the test delta from Step 1, the frontend delta, the five mutation
-results (Tasks 1–6), and the departures from the spec listed at the top of this plan. Do not merge, push or
-deploy. The branch is `feat/per-user-keys-s2` in `.worktrees/per-user-keys-s2`.
+Report in plain words: what was built, the test delta from Step 1, the frontend delta, the nine mutation
+results by name (Task 1: 1, Task 2: 2, Task 3: 1, Task 4: 1, Task 5: 2, Task 6: 2), and the departures
+from the spec listed at the top of this plan. Do not merge, push or deploy. The branch is `feat/per-user-keys-s2` in `.worktrees/per-user-keys-s2`.
 
 ## Spec coverage (self-review)
 
@@ -1810,8 +2078,8 @@ deploy. The branch is `feat/per-user-keys-s2` in `.worktrees/per-user-keys-s2`.
 | `enqueue_for_pair`, `bulk_enqueue_for_calls`, `reconcile_missing_rankings` skip excluded pairs | 2 |
 | `backfill_profile` (profile edit, bootstrap, admin re-rank) skips excluded pairs | 2 |
 | Switching off deletes that profile's pending jobs for the source | 3, 4 |
-| A job already claimed is dropped | 2 (worker) |
-| The calls list hides excluded sources' calls; rankings kept | 5 |
+| A job already claimed is dropped | 2 (worker, at job start and before the paid request) |
+| The calls list hides excluded sources' calls; rankings kept | 5 (list, rail counts, scoring banner), 6 (cache refresh) |
 | Switching on queues the missing pairs (exactly) | 3 |
 | Contract 12: funder state moves no fingerprint | 3 |
-| Owner chooses (UI) | 4, 6 |
+| Owner chooses (UI) | 4, 6 (one funder per click) |
