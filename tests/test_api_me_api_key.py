@@ -200,3 +200,18 @@ def test_checks_are_rate_limited_per_user(
     codes = [client.put("/api/me/api-key", json={"api_key": KEY}).status_code for _ in range(6)]
     assert codes == [400] * 5 + [429]
     assert len(checker.calls) == 5
+
+
+def test_the_key_check_rate_limit_is_per_user_not_shared(
+    monkeypatch, pg_url, pg_session_factory, make_app, test_client_factory
+):
+    app = _app(monkeypatch, pg_url, make_app)
+    app.state.key_checker = checker = FakeChecker("rejected")
+    a, _ = _client(app, pg_session_factory, test_client_factory, email="a@umu.se")
+    b, _ = _client(app, pg_session_factory, test_client_factory, email="b@umu.se")
+    codes = [a.put("/api/me/api-key", json={"api_key": KEY}).status_code for _ in range(6)]
+    assert codes == [400] * 5 + [429]
+    assert len(checker.calls) == 5
+    # A is locked out; B has used none of their own budget.
+    assert b.put("/api/me/api-key", json={"api_key": KEY2}).status_code == 400
+    assert checker.calls[-1] == KEY2 and len(checker.calls) == 6
