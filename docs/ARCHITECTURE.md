@@ -45,7 +45,7 @@ Read this before claiming two tables share, or do not share, a rule.
 
 ## Tables
 
-48 mapped tables, 31 of them parked.
+49 mapped tables, 31 of them parked.
 
 | table | class | cols | FKs | CHECKs | indexes |
 |---|---|---|---|---|---|
@@ -90,6 +90,7 @@ Read this before claiming two tables share, or do not share, a rule.
 | `subscriptions` | `Subscription` | 5 | 2 | 0 | 0 |
 | `turn_jobs` (parked) | `TurnJob` | 11 | 3 | 1 | 2 |
 | `uncited_claims_jobs` (parked) | `UncitedClaimsJob` | 15 | 2 | 1 | 2 |
+| `user_api_keys` | `UserApiKey` | 14 | 1 | 3 | 0 |
 | `user_claim_annotations` (parked) | `UserClaimAnnotation` | 19 | 3 | 2 | 1 |
 | `users` | `User` | 16 | 2 | 3 | 1 |
 | `workspace_events` (parked) | `WorkspaceEvent` | 6 | 2 | 0 | 2 |
@@ -121,6 +122,7 @@ Every CHECK constraining a `status`- or `state`-like column. Divergence here is 
 | `review_runs` (parked) | `ck_review_runs_status` | `status IN ('queued','running','done','failed','cancelled','partial')` |
 | `turn_jobs` (parked) | `ck_turn_jobs_status` | `status IN ('queued','running','completed','failed','cancelled')` |
 | `uncited_claims_jobs` (parked) | `ck_uncited_claims_jobs_status` | `status IN ('queued','running','completed','failed')` |
+| `user_api_keys` | `ck_user_api_keys_status` | `status IN ('working', 'rejected', 'out_of_credit', 'spend_limit')` |
 | `user_claim_annotations` (parked) | `ck_user_claim_annotations_status` | `status IN ('open','inserted','dismissed','stale')` |
 | `users` | `ck_users_status_valid` | `status IN ('pending', 'active', 'disabled')` |
 | `workspace_setup_jobs` (parked) | `ck_workspace_setup_jobs_status` | `status IN ('queued','running','waiting_for_rubric_review','done','failed','cancelled')` |
@@ -170,6 +172,7 @@ Every CHECK constraining a `status`- or `state`-like column. Divergence here is 
 | `subscriptions` | `user_id` → `users.id` (CASCADE)<br>`profile_id` → `profiles.id` (CASCADE) |
 | `turn_jobs` (parked) | `workspace_id` → `workspaces.id` (CASCADE)<br>`user_turn_id` → `chat_turns.id` (SET NULL)<br>`submitted_by_user_id` → `users.id` (RESTRICT) |
 | `uncited_claims_jobs` (parked) | `workspace_id` → `workspaces.id` (CASCADE)<br>`requested_by` → `users.id` (SET NULL) |
+| `user_api_keys` | `user_id` → `users.id` (CASCADE) |
 | `user_claim_annotations` (parked) | `workspace_id` → `workspaces.id` (CASCADE)<br>`reference_id` → `references.id` (SET NULL)<br>`resolved_by_user_id` → `users.id` (SET NULL) |
 | `users` | `approved_by_user_id` → `users.id` (SET NULL)<br>`default_profile_id` → `profiles.id` (SET NULL) |
 | `workspace_events` (parked) | `workspace_id` → `workspaces.id` (CASCADE)<br>`actor_id` → `users.id` (SET NULL) |

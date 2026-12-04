@@ -37,6 +37,7 @@ from grant_lab.db.models.calls import (
 )
 from grant_lab.db.models.identity import (
     User,
+    UserApiKey,
 )
 from grant_lab.db.models.profiles import (
     Profile,
@@ -80,4 +81,5 @@ __all__ = [
     "Source",
     "Subscription",
     "User",
+    "UserApiKey",
 ]
