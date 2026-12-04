@@ -42,6 +42,7 @@ from grant_lab.db.models.identity import (
 from grant_lab.db.models.profiles import (
     Profile,
     ProfileBootstrapJob,
+    ProfileExcludedSource,
     ProfileKind,
     ProfileLevel,
     ProfileViewer,
@@ -72,6 +73,7 @@ __all__ = [
     "ORIENTATION_ITEMS_PER_PAGE",
     "Profile",
     "ProfileBootstrapJob",
+    "ProfileExcludedSource",
     "ProfileKind",
     "ProfileLevel",
     "ProfileViewer",

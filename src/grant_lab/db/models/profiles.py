@@ -231,3 +231,28 @@ class ProfileBootstrapJob(Base):
     )
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class ProfileExcludedSource(Base):
+    """A funder (source) switched OFF for one profile.
+
+    Per-user keys spec, Part 2 "Funder choice": a profile stores only the
+    sources it has switched off, so a source added later is on for every
+    profile with no backfill. A row table, not a list column on `profiles`:
+    writing any column of `profiles` fires its `onupdate` and moves
+    `updated_at`, which the freshness rule's legacy arm reads
+    (ranking/freshness.py), so a funder switch would make that profile's
+    legacy-stamped pairs due again.
+    """
+
+    __tablename__ = "profile_excluded_sources"
+
+    profile_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("profiles.id", ondelete="CASCADE"), primary_key=True
+    )
+    source_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("sources.id", ondelete="CASCADE"), primary_key=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )

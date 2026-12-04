@@ -45,7 +45,7 @@ Read this before claiming two tables share, or do not share, a rule.
 
 ## Tables
 
-49 mapped tables, 31 of them parked.
+50 mapped tables, 31 of them parked.
 
 | table | class | cols | FKs | CHECKs | indexes |
 |---|---|---|---|---|---|
@@ -76,6 +76,7 @@ Read this before claiming two tables share, or do not share, a rule.
 | `llm_spend` (parked) | `LlmSpend` | 10 | 1 | 3 | 2 |
 | `phase_approvals` (parked) | `PhaseApproval` | 6 | 2 | 1 | 1 |
 | `profile_bootstrap_jobs` | `ProfileBootstrapJob` | 11 | 1 | 1 | 0 |
+| `profile_excluded_sources` | `ProfileExcludedSource` | 3 | 2 | 0 | 0 |
 | `profile_viewers` | `ProfileViewer` | 3 | 2 | 0 | 0 |
 | `profiles` | `Profile` | 16 | 2 | 4 | 2 |
 | `proposed_changes` (parked) | `ProposedChange` | 19 | 4 | 4 | 2 |
@@ -159,6 +160,7 @@ Every CHECK constraining a `status`- or `state`-like column. Divergence here is 
 | `llm_spend` (parked) | `workspace_id` → `workspaces.id` (CASCADE) |
 | `phase_approvals` (parked) | `workspace_id` → `workspaces.id` (CASCADE)<br>`approving_user_id` → `users.id` (RESTRICT) |
 | `profile_bootstrap_jobs` | `profile_id` → `profiles.id` (CASCADE) |
+| `profile_excluded_sources` | `profile_id` → `profiles.id` (CASCADE)<br>`source_id` → `sources.id` (CASCADE) |
 | `profile_viewers` | `profile_id` → `profiles.id` (CASCADE)<br>`user_id` → `users.id` (CASCADE) |
 | `profiles` | `parent_profile_id` → `profiles.id` (SET NULL)<br>`created_by` → `users.id` (RESTRICT) |
 | `proposed_changes` (parked) | `workspace_id` → `workspaces.id` (CASCADE)<br>`triggering_turn_id` → `chat_turns.id` (SET NULL)<br>`created_by` → `users.id` (SET NULL)<br>`resolved_by` → `users.id` (SET NULL) |
