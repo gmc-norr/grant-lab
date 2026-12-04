@@ -1,5 +1,8 @@
 """Spec contract test 7 (queueing half): a switched-off source queues nothing for
-that profile through every queueing path, and the worker never rates it."""
+that profile through every queueing path, and the worker sends no PAID model
+request for it. The worker skips the pair at the start of a job and again right
+before the paid call; a FREE local rating already in flight when the funder is
+switched off can still be written."""
 
 from __future__ import annotations
 
