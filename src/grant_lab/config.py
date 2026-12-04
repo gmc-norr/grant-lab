@@ -194,6 +194,17 @@ class Settings(BaseSettings):
     # rank_pair then routes every pair to the local client and the
     # escalation settings are ignored.
     anthropic_api_key: str | None = Field(default=None, alias="ANTHROPIC_API_KEY")
+    api_key_kek: str | None = Field(
+        default=None,
+        alias="API_KEY_KEK",
+        description=(
+            "Master key that wraps users' saved API keys: urlsafe base64 of 32 random bytes. "
+            "Unset = users cannot save keys. Changing it makes every saved key unreadable, so "
+            'users would have to save theirs again. Make one with: python -c "import base64,'
+            'secrets;print(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())". '
+            "Replaced by Azure Key Vault in the Azure move."
+        ),
+    )
     profile_bootstrap_tick_seconds: int = Field(
         default=30,
         alias="PROFILE_BOOTSTRAP_TICK_SECONDS",
