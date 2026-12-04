@@ -4,7 +4,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
-from sqlalchemy import ColumnElement, func, or_, select, true
+from sqlalchemy import ColumnElement, and_, func, or_, select, true
 from sqlalchemy.orm import Session
 
 from grant_lab.db.models import (
@@ -16,6 +16,7 @@ from grant_lab.db.models import (
     Subscription,
     User,
 )
+from grant_lab.profiles.funders import switched_off_for
 from grant_lab.ranking.must_include import (
     normalize_must_terms,
     pg_word_boundary_pattern,
@@ -203,6 +204,9 @@ def assemble_for_user(session: Session, *, user_id: int, now: datetime) -> Diges
         excl_clause: ColumnElement[bool] = (
             Call.id.notin_(excluded_list) if excluded_list else true()
         )
+        # Funder choice (per-user keys spec, Part 2): never mail a call from a
+        # source this profile switched off.
+        excl_clause = and_(excl_clause, ~switched_off_for(profile.id))
 
         # Shared normalization (min length) with the ranking path so the SAME
         # terms are considered on both sides (B11 Defect 1).
@@ -393,9 +397,7 @@ def assemble_for_user(session: Session, *, user_id: int, now: datetime) -> Diges
 
     # Whole-payload cap: trim must_include entries across all sections
     # collectively so M profiles don't multiply the per-profile cap.
-    _must_total = sum(
-        sum(1 for e in sec.entries if e.bucket == "must_include") for sec in sections
-    )
+    _must_total = sum(sum(1 for e in sec.entries if e.bucket == "must_include") for sec in sections)
     if _must_total > DIGEST_TOTAL_MUST_INCLUDE_CAP:
         _remaining = DIGEST_TOTAL_MUST_INCLUDE_CAP
         for sec in sections:

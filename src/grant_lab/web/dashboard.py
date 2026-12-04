@@ -35,6 +35,7 @@ from grant_lab.db.models import (
     User,
 )
 from grant_lab.db.projections import call_columns_no_response_renders
+from grant_lab.profiles.funders import switched_off_for
 from grant_lab.web.profile_access import can_read_profile, readable_profile_ids
 
 # Score threshold for counting "high match" calls in the dashboard summary.
@@ -274,14 +275,21 @@ def _ranking_counts(session: Session, profile_id: int) -> tuple[int, int]:
     `pending` is deliberately left as a row count: `uq_ranking_jobs_active_pair`
     is unique on (call_id, profile_id) WHERE status IN ('pending','running'), so
     rows and pairs are the same number there by construction.
+
+    Funder choice (per-user keys spec, Part 2): both numbers skip calls from a
+    source switched off for this profile. The feed hides those calls, so a
+    banner that counted them would say "1 call couldn't be scored" over an
+    empty inbox. A RUNNING job for such a call is skipped by the worker anyway.
     """
     pending = (
         session.scalar(
             select(func.count())
             .select_from(RankingJob)
+            .join(Call, Call.id == RankingJob.call_id)
             .where(
                 RankingJob.profile_id == profile_id,
                 RankingJob.status.in_((RankingJobStatus.PENDING, RankingJobStatus.RUNNING)),
+                ~switched_off_for(profile_id),
             )
         )
         or 0
@@ -304,6 +312,7 @@ def _ranking_counts(session: Session, profile_id: int) -> tuple[int, int]:
                 # a closed call is not work.
                 or_(Call.deadline.is_(None), Call.deadline > datetime.now(UTC)),
                 ~scored.exists(),
+                ~switched_off_for(profile_id),
             )
         )
         or 0
@@ -425,6 +434,12 @@ def _base_call_filters(
     it for two of the four views.
     """
     filters = [_decision_predicate(view, user_id=user_id, profile_id=profile_id)]
+    # Funder choice (per-user keys spec, Part 2): the inbox and the archive hide
+    # calls from a source switched off for this profile. Saved and Hidden do
+    # not: they list the user's own decisions, and a saved call must not vanish
+    # because its funder was switched off later (the same reason as D1).
+    if profile_id is not None and view in ("inbox", "archive"):
+        filters.append(~switched_off_for(profile_id))
     if source_id is not None:
         filters.append(Call.source_id == source_id)
     if q and q.strip():
