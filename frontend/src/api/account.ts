@@ -54,18 +54,21 @@ export function useSaveApiKey() {
     async (apiKey: string): Promise<boolean> => {
       setPending(true);
       setError(null);
+      // One return at the end, not one per arm: v8 counts the unreachable
+      // spot after a try/finally whose arms both return as a missed branch.
+      let ok = false;
       try {
         const summary = unwrap(await api.PUT("/api/me/api-key", { body: { api_key: apiKey } }));
         qc.setQueryData<AccountSettings>(["me-settings"], (old) =>
           old ? { ...old, api_key: summary } : old,
         );
-        return true;
+        ok = true;
       } catch (e) {
         setError(e);
-        return false;
       } finally {
         setPending(false);
       }
+      return ok;
     },
     [qc],
   );

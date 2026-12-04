@@ -1,5 +1,5 @@
 import { QueryClient } from "@tanstack/react-query";
-import { renderHook, waitFor } from "@testing-library/react";
+import { act, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 
 import { queryWrapper } from "../test-utils";
@@ -7,6 +7,7 @@ import * as clientMod from "./client";
 import {
   useAccountSettings,
   useChangePassword,
+  useSaveApiKey,
   useSaveSubscriptions,
   useUpdateName,
 } from "./account";
@@ -57,4 +58,42 @@ it("useSaveSubscriptions PUTs the id set + invalidates ['me-settings']", async (
   await result.current.mutateAsync([1]);
   expect(put).toHaveBeenCalledWith("/api/me/subscriptions", { body: { profile_ids: [1] } });
   expect(invalidate).toHaveBeenCalledWith({ queryKey: ["me-settings"] });
+});
+
+const KEY_SUMMARY = {
+  last4: "ab12", status: "working",
+  checked_at: "2026-12-04T09:00:00Z", updated_at: "2026-12-04T09:00:00Z",
+};
+
+it("useSaveApiKey does not invent settings when none are cached", async () => {
+  // Only the summary is written into an EXISTING settings entry; with nothing
+  // cached there is nothing to patch, and the next GET fills it in.
+  vi.spyOn(clientMod.api, "PUT").mockResolvedValue({ data: KEY_SUMMARY, error: undefined } as never);
+  const qc = new QueryClient();
+  const { result } = renderHook(() => useSaveApiKey(), { wrapper: queryWrapper(qc) });
+  let ok: boolean | undefined;
+  await act(async () => { ok = await result.current.save("sk-ant-api03-SECRETSECRETSECRETSECRETab12"); });
+  expect(ok).toBe(true);
+  expect(qc.getQueryData(["me-settings"])).toBeUndefined();
+  expect(result.current.isPending).toBe(false);
+  expect(result.current.error).toBeNull();
+});
+
+it("useSaveApiKey reports a refusal, then clears it on the next try", async () => {
+  const put = vi.spyOn(clientMod.api, "PUT").mockResolvedValueOnce({
+    error: { error: { code: "bad_request", message: "Anthropic did not accept this key." } },
+  } as never);
+  const qc = new QueryClient();
+  qc.setQueryData(["me-settings"], { ...SETTINGS, api_key: null });
+  const { result } = renderHook(() => useSaveApiKey(), { wrapper: queryWrapper(qc) });
+  let ok: boolean | undefined;
+  await act(async () => { ok = await result.current.save("sk-ant-api03-wrongwrongwrongwrongwrong"); });
+  expect(ok).toBe(false);
+  expect(result.current.error).not.toBeNull();
+  expect(result.current.isPending).toBe(false);
+  put.mockResolvedValueOnce({ data: KEY_SUMMARY, error: undefined } as never);
+  await act(async () => { ok = await result.current.save("sk-ant-api03-SECRETSECRETSECRETSECRETab12"); });
+  expect(ok).toBe(true);
+  expect(result.current.error).toBeNull();
+  expect(qc.getQueryData(["me-settings"])).toMatchObject({ api_key: KEY_SUMMARY });
 });

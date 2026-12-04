@@ -246,3 +246,44 @@ it("says that saving a key costs nothing yet", async () => {
   renderWithProviders(<Settings />);
   expect(await screen.findByText(/not used yet/i)).toBeInTheDocument();
 });
+
+it("replaces a saved key, and Cancel backs out without sending anything", async () => {
+  mockGet({ ...SETTINGS, api_key: SAVED });
+  const put = vi.spyOn(clientMod.api, "PUT").mockResolvedValue({
+    data: { ...SAVED, last4: "cd34" }, error: undefined,
+  } as never);
+  renderWithProviders(<Settings />);
+  fireEvent.click(await screen.findByRole("button", { name: /replace key/i }));
+  fireEvent.change(screen.getByLabelText(/your new key/i), { target: { value: "sk-ant-api03-typedthenabandoned" } });
+  fireEvent.click(screen.getByRole("button", { name: /cancel/i }));
+  expect(screen.queryByLabelText(/your new key/i)).toBeNull();
+  expect(put).not.toHaveBeenCalled();
+  // Opening the form again starts empty: Cancel threw the typed text away.
+  fireEvent.click(screen.getByRole("button", { name: /replace key/i }));
+  const input = screen.getByLabelText(/your new key/i);
+  expect(input).toHaveValue("");
+  fireEvent.change(input, { target: { value: "sk-ant-api03-NEWNEWNEWNEWNEWNEWcd34" } });
+  fireEvent.click(screen.getByRole("button", { name: /check and save key/i }));
+  expect(await screen.findByText(/sk-ant-…cd34/)).toBeInTheDocument();
+  expect(screen.queryByLabelText(/your new key/i)).toBeNull();
+  expect(put).toHaveBeenCalledTimes(1);
+});
+
+it("shows a failed delete, and sends nothing when the user says no", async () => {
+  mockGet({ ...SETTINGS, api_key: SAVED });
+  const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+  const del = vi.spyOn(clientMod.api, "DELETE").mockResolvedValue({
+    error: { error: { code: "internal_error", message: "Service unavailable" } },
+  } as never);
+  renderWithProviders(<Settings />);
+  const button = await screen.findByRole("button", { name: /delete key/i });
+  fireEvent.click(button);
+  expect(del).not.toHaveBeenCalled();
+  confirm.mockReturnValue(true);
+  fireEvent.click(button);
+  expect(await screen.findByRole("alert")).toHaveTextContent("Service unavailable");
+  expect(screen.getByText(/sk-ant-…ab12/)).toBeInTheDocument();
+  // The mutation runs a tick after the click, so the "no" click is counted
+  // here, after both clicks have settled: only the "yes" one may have sent.
+  expect(del).toHaveBeenCalledTimes(1);
+});
