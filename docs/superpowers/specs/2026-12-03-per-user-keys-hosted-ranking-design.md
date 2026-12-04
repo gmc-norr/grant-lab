@@ -44,7 +44,7 @@ drop the broad calls the user wants); per-viewer billing; email alerts (email is
 **Storage (envelope encryption).**
 
 - New table `user_api_keys`, one row per user: `user_id` (unique, FK users ON DELETE CASCADE), `provider`
-  (`'anthropic'`), `version` (integer, +1 on every replace), `ciphertext`, `nonce`, `wrapped_data_key`,
+  (`'anthropic'`), `version` (integer from one shared sequence: a new, bigger number on every save, never reused, even after a delete), `ciphertext`, `nonce`, `wrapped_data_key`,
   `kek_id` (which master key wrapped it), `last4`, `status` (`working` | `rejected` | `out_of_credit` |
   `spend_limit`), `status_detail`, `checked_at`, `created_at`, `updated_at`.
 - Each key is encrypted with its own random 256-bit data key (AES-GCM, from `cryptography`, already a

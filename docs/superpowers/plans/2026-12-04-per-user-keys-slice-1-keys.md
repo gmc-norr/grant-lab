@@ -19,14 +19,34 @@ Part 1 and build-order slice 1. Slice 1 deliberately leaves out: the pre-flight 
 mapping during ratings, the "Try again" button, the hourly re-check, and the first-save cost estimate.
 Those belong to slice 4 (rating), where something uses the key.
 
+**Plan revision 2 (2026-12-04),** after an outside review. All 8 points were checked against the code
+before this change:
+- Every 422 reply stops echoing the rejected input. Before, a malformed body echoed the key.
+- The checker talks only to `https://api.anthropic.com`, follows no redirect, and keeps the SDK's
+  debug logs (which print reply headers) switched off.
+- `version` comes from one shared sequence, so a delete followed by a new save never reuses a number.
+- The save re-checks the session under the user lock after the slow check, and reads its reply inside
+  the same transaction.
+- The page never puts the key into TanStack Query's caches.
+- Delete stays visible when key storage is switched off.
+- The snippets now pass mypy, ruff and tsc.
+- The page says that nothing is charged yet.
+
 ## Global Constraints
 
 - No real Anthropic call anywhere in tests. Every check goes through `httpx.MockTransport` or a fake checker
   on `app.state.key_checker`.
 - The plaintext key must never appear in a log record, an API response, an error message, or any DB column.
-- A 422 from FastAPI echoes the rejected input (`web/api/errors.py`, `json_safe_detail`). So the request
-  model for the key has **no** pydantic length or pattern constraint; all checks are in the handler, with
-  messages that never contain the input.
+- A 422 reply must never echo the rejected input. Pydantic puts it in each error's `input` field. That
+  happens for a missing field, a wrong type (`{"api_key": [KEY]}`) and a non-object body, not just for
+  length or pattern limits (measured 2026-12-04 with pydantic directly). Task 4 makes the shared 422
+  handler in `main.py` drop `input` on every route. Also, the key's request model has no length or pattern
+  constraint; the handler checks the shape and answers without the input.
+- The key check sends the key only to `https://api.anthropic.com`. It pins that base URL, so
+  `ANTHROPIC_BASE_URL` is ignored, and it never follows a redirect: httpx keeps `X-Api-Key` across
+  origins. Measured: the SDK's default client follows a 307 to another host.
+- The `anthropic` SDK logger stays at INFO or above. At DEBUG the SDK logs every reply's headers. Measured:
+  a reply header that echoes the key lands in the log.
 - The `API_KEY_KEK` value must never be printed, logged or put into an exception message.
 - Never `cat`, `tail` or print any `.env` file. Never edit `.env` in this plan.
 - New tests that build an app use the `make_app` or `test_client_factory` fixture, never a bare
@@ -336,7 +356,7 @@ Expected: `.env.example` changes by a few lines naming `API_KEY_KEK` with an emp
 - [ ] **Step 7: Commit**
 
 ```bash
-cd $W && uv run ruff check src/grant_lab/keys tests/test_keys_envelope.py src/grant_lab/config.py && uv run ruff format src/grant_lab/keys/__init__.py src/grant_lab/keys/envelope.py tests/test_keys_envelope.py src/grant_lab/config.py && git add src/grant_lab/keys tests/test_keys_envelope.py src/grant_lab/config.py .env.example && git commit -q -m "feat(keys): envelope-encrypt users' API keys under a stand-in master key
+cd $W && uv run ruff format src/grant_lab/keys/__init__.py src/grant_lab/keys/envelope.py tests/test_keys_envelope.py src/grant_lab/config.py && uv run ruff check src/grant_lab/keys tests/test_keys_envelope.py src/grant_lab/config.py && git add src/grant_lab/keys tests/test_keys_envelope.py src/grant_lab/config.py .env.example && git commit -q -m "feat(keys): envelope-encrypt users' API keys under a stand-in master key
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -359,7 +379,12 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
   - `UserApiKey` model (columns below)
   - `KEY_STATUSES = ("working", "rejected", "out_of_credit", "spend_limit")`
   - `@dataclass(frozen=True) class KeySummary(last4: str, status: str, checked_at: datetime, updated_at: datetime)`
-  - `save_key(session, *, user_id: int, plaintext: str, status: str, master: MasterKey, now: datetime) -> int` (returns the new `version`; caller commits)
+  - `save_key(session, *, user_id: int, plaintext: str, status: str, master: MasterKey, now: datetime) -> int`
+    (returns the new `version`; caller commits). `version` is drawn from the Postgres sequence
+    `user_api_keys_version_seq` on every save. So it always grows and is **never reused, even after a
+    delete**. Slice 4 matches late errors and in-memory keys by `(user_id, version)`. If a delete
+    followed by a new save reused version 1, a late 401 for the old key would mark the new key
+    `rejected`. Numbers are not consecutive per user; only "bigger than before" is promised.
   - `delete_key(session, *, user_id: int) -> bool` (caller commits)
   - `key_summary(session, *, user_id: int) -> KeySummary | None`
   - `reveal_key(session, *, user_id: int, master: MasterKey) -> str | None` (used by slice 4's worker; tested now)
@@ -398,7 +423,7 @@ def test_save_then_reveal_and_summary(pg_session_factory):
     m = LocalMasterKey(os.urandom(32))
     uid = _user(pg_session_factory)
     with pg_session_factory() as s:
-        assert save_key(s, user_id=uid, plaintext=KEY1, status="working", master=m, now=T0) == 1
+        assert save_key(s, user_id=uid, plaintext=KEY1, status="working", master=m, now=T0) >= 1
         s.commit()
     with pg_session_factory() as s:
         assert reveal_key(s, user_id=uid, master=m) == KEY1
@@ -407,21 +432,36 @@ def test_save_then_reveal_and_summary(pg_session_factory):
     assert (summary.last4, summary.status, summary.checked_at) == ("k1k1", "working", T0)
 
 
-def test_replace_bumps_version_and_keeps_created_at(pg_session_factory):
+def test_replace_raises_version_and_keeps_created_at(pg_session_factory):
     m = LocalMasterKey(os.urandom(32))
     uid = _user(pg_session_factory)
     with pg_session_factory() as s:
-        save_key(s, user_id=uid, plaintext=KEY1, status="working", master=m, now=T0)
+        v1 = save_key(s, user_id=uid, plaintext=KEY1, status="working", master=m, now=T0)
         s.commit()
     with pg_session_factory() as s:
         created = s.scalar(select(UserApiKey.created_at).where(UserApiKey.user_id == uid))
         later = T0 + timedelta(hours=1)
-        assert save_key(s, user_id=uid, plaintext=KEY2, status="out_of_credit", master=m, now=later) == 2
+        v2 = save_key(s, user_id=uid, plaintext=KEY2, status="out_of_credit", master=m, now=later)
         s.commit()
+    assert v2 > v1
     with pg_session_factory() as s:
         row = s.scalar(select(UserApiKey).where(UserApiKey.user_id == uid))
-        assert (row.version, row.status, row.last4, row.created_at) == (2, "out_of_credit", "k2k2", created)
+        assert row is not None
+        assert (row.version, row.status, row.last4, row.created_at) == (v2, "out_of_credit", "k2k2", created)
         assert reveal_key(s, user_id=uid, master=m) == KEY2
+
+
+def test_delete_then_save_again_never_reuses_a_version(pg_session_factory):
+    m = LocalMasterKey(os.urandom(32))
+    uid = _user(pg_session_factory)
+    with pg_session_factory() as s:
+        v1 = save_key(s, user_id=uid, plaintext=KEY1, status="working", master=m, now=T0)
+        s.commit()
+        assert delete_key(s, user_id=uid) is True
+        s.commit()
+        v2 = save_key(s, user_id=uid, plaintext=KEY2, status="working", master=m, now=T0)
+        s.commit()
+    assert v2 > v1
 
 
 def test_no_column_holds_the_plaintext(pg_session_factory):
@@ -499,7 +539,7 @@ Expected: `ImportError: cannot import name 'UserApiKey'`.
 - [ ] **Step 3: Add the model**
 
 In `src/grant_lab/db/models/identity.py`, add any of `LargeBinary`, `UniqueConstraint`, `ForeignKey`,
-`Integer`, `String`, `Text`, `BigInteger`, `CheckConstraint`, `DateTime`, `func`, `text` that are not already
+`String`, `Text`, `BigInteger`, `CheckConstraint`, `DateTime`, `func`, `text` that are not already
 in its `from sqlalchemy import (...)` list. Then add at the end of the file:
 
 ```python
@@ -510,8 +550,9 @@ class UserApiKey(Base):
     """A user's own provider API key, envelope-encrypted (spec 2026-12-03, Part 1).
 
     Never holds the plaintext. Write-only: no API route returns more than `last4`.
-    `version` goes up by one on every replace, so a later slice can tell which key
-    an error belongs to. `aad` for the ciphertext is "user_api_keys:<user_id>"
+    `version` is drawn from `user_api_keys_version_seq` on every save, so it
+    grows and is never reused, even after a delete. A later slice uses it to tell
+    which key an error belongs to. `aad` for the ciphertext is "user_api_keys:<user_id>"
     (keys/store.py), which binds it to this row's owner.
     """
 
@@ -531,7 +572,9 @@ class UserApiKey(Base):
         BigInteger, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
     )
     provider: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("'anthropic'"))
-    version: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("1"))
+    version: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, server_default=text("nextval('user_api_keys_version_seq')")
+    )
     ciphertext: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
     nonce: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
     wrapped_data_key: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
@@ -566,6 +609,9 @@ Spec docs/superpowers/specs/2026-12-03-per-user-keys-hosted-ranking-design.md,
 Part 1. One row per user. The plaintext is never stored: `ciphertext` is
 AES-GCM under a per-row data key, and `wrapped_data_key` is that data key
 wrapped by the master key named in `kek_id`.
+
+`version` comes from its own sequence, not from a per-row counter, so a key
+saved after a delete never gets a number an earlier key had.
 """
 
 from __future__ import annotations
@@ -581,6 +627,7 @@ depends_on = None
 
 
 def upgrade() -> None:
+    op.execute("CREATE SEQUENCE user_api_keys_version_seq")
     op.create_table(
         "user_api_keys",
         sa.Column("id", sa.BigInteger(), primary_key=True, autoincrement=True),
@@ -591,7 +638,12 @@ def upgrade() -> None:
             nullable=False,
         ),
         sa.Column("provider", sa.Text(), nullable=False, server_default=sa.text("'anthropic'")),
-        sa.Column("version", sa.Integer(), nullable=False, server_default=sa.text("1")),
+        sa.Column(
+            "version",
+            sa.BigInteger(),
+            nullable=False,
+            server_default=sa.text("nextval('user_api_keys_version_seq')"),
+        ),
         sa.Column("ciphertext", sa.LargeBinary(), nullable=False),
         sa.Column("nonce", sa.LargeBinary(), nullable=False),
         sa.Column("wrapped_data_key", sa.LargeBinary(), nullable=False),
@@ -618,6 +670,7 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     op.drop_table("user_api_keys")
+    op.execute("DROP SEQUENCE user_api_keys_version_seq")
 ```
 
 - [ ] **Step 5: Write the store**
@@ -631,8 +684,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Any
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
@@ -661,12 +715,15 @@ def save_key(
     master: MasterKey,
     now: datetime,
 ) -> int:
-    """Insert or replace the user's key in one statement; return its new version."""
+    """Insert or replace the user's key in one statement; return its new version.
+
+    The version is a fresh number from `user_api_keys_version_seq`, on insert
+    (the column default) and on replace (below), so it is never reused.
+    """
     sealed = seal(plaintext, aad=key_aad(user_id), master=master)
-    values = {
+    values: dict[str, Any] = {
         "user_id": user_id,
         "provider": "anthropic",
-        "version": 1,
         "ciphertext": sealed.ciphertext,
         "nonce": sealed.nonce,
         "wrapped_data_key": sealed.wrapped_data_key,
@@ -678,18 +735,22 @@ def save_key(
         "created_at": now,
         "updated_at": now,
     }
-    stmt = pg_insert(UserApiKey).values(**values)
-    replace = {k: stmt.excluded[k] for k in values if k not in ("user_id", "version", "created_at")}
-    replace["version"] = UserApiKey.version + 1
-    stmt = stmt.on_conflict_do_update(
+    insert = pg_insert(UserApiKey).values(**values)
+    replace: dict[str, Any] = {
+        k: insert.excluded[k] for k in values if k not in ("user_id", "created_at")
+    }
+    replace["version"] = func.nextval("user_api_keys_version_seq")
+    stmt = insert.on_conflict_do_update(
         constraint="uq_user_api_keys_user_id", set_=replace
     ).returning(UserApiKey.version)
     return session.execute(stmt).scalar_one()
 
 
 def delete_key(session: Session, *, user_id: int) -> bool:
-    result = session.execute(delete(UserApiKey).where(UserApiKey.user_id == user_id))
-    return (result.rowcount or 0) > 0
+    gone = session.execute(
+        delete(UserApiKey).where(UserApiKey.user_id == user_id).returning(UserApiKey.id)
+    ).first()
+    return gone is not None
 
 
 def key_summary(session: Session, *, user_id: int) -> KeySummary | None:
@@ -713,7 +774,7 @@ def reveal_key(session: Session, *, user_id: int, master: MasterKey) -> str | No
 - [ ] **Step 6: Run the tests**
 
 Run: `cd $W && uv run pytest tests/test_keys_store.py -q`
-Expected: `7 passed`. (The `pg_session_factory` fixture migrates to head, so it runs 0086.)
+Expected: `8 passed`. (The `pg_session_factory` fixture migrates to head, so it runs 0086.)
 
 - [ ] **Step 7: Regenerate the architecture map and run its gates**
 
@@ -722,13 +783,13 @@ cd $W && uv run python scripts/gen_architecture.py && git diff --stat docs/ARCHI
 ```
 
 Expected: `docs/ARCHITECTURE.md` gains the `user_api_keys` table, its FK (`users`, CASCADE) and its status
-vocabulary; all architecture tests pass. If a migration-numbering or migration test fails, read its message;
+vocabulary. Then run `cd $W && uv run mypy src/grant_lab/keys` and expect 0 errors; all architecture tests pass. If a migration-numbering or migration test fails, read its message;
 do not loosen the test.
 
 - [ ] **Step 8: Commit**
 
 ```bash
-cd $W && uv run ruff check src/grant_lab/keys src/grant_lab/db/models alembic/versions/0086_user_api_keys.py tests/test_keys_store.py && uv run ruff format src/grant_lab/keys/store.py src/grant_lab/db/models/identity.py src/grant_lab/db/models/__init__.py alembic/versions/0086_user_api_keys.py tests/test_keys_store.py && git add src/grant_lab/keys/store.py src/grant_lab/db/models/identity.py src/grant_lab/db/models/__init__.py alembic/versions/0086_user_api_keys.py tests/test_keys_store.py docs/ARCHITECTURE.md && git commit -q -m "feat(keys): user_api_keys table and store, one encrypted key per user
+cd $W && uv run ruff format src/grant_lab/keys/store.py src/grant_lab/db/models/identity.py src/grant_lab/db/models/__init__.py alembic/versions/0086_user_api_keys.py tests/test_keys_store.py && uv run ruff check src/grant_lab/keys src/grant_lab/db/models alembic/versions/0086_user_api_keys.py tests/test_keys_store.py && git add src/grant_lab/keys/store.py src/grant_lab/db/models/identity.py src/grant_lab/db/models/__init__.py alembic/versions/0086_user_api_keys.py tests/test_keys_store.py docs/ARCHITECTURE.md && git commit -q -m "feat(keys): user_api_keys table and store, one encrypted key per user
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -743,7 +804,9 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 
 **Interfaces:**
 - Produces: `CheckOutcome = Literal["working", "out_of_credit", "rejected", "unavailable"]` and
-  `check_key(api_key: str, *, http_client: httpx.Client | None = None, timeout: float = 10.0) -> CheckOutcome`
+  `check_key(api_key: str, *, transport: httpx.BaseTransport | None = None, timeout: float = 10.0) -> CheckOutcome`.
+  Tests pass a `transport` (an `httpx.MockTransport`), not a whole client. `check_key` always builds its
+  own `httpx.Client(follow_redirects=False)`, so nobody can hand it a client that follows redirects.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -779,21 +842,26 @@ def _err(status: int, etype: str) -> httpx.Response:
     )
 
 
-def _client(handler) -> tuple[httpx.Client, list[httpx.Request]]:
+def _transport(handler) -> tuple[httpx.MockTransport, list[httpx.Request]]:
     seen: list[httpx.Request] = []
 
     def wrapped(request: httpx.Request) -> httpx.Response:
         seen.append(request)
         return handler(request)
 
-    return httpx.Client(transport=httpx.MockTransport(wrapped)), seen
+    return httpx.MockTransport(wrapped), seen
 
 
 def test_working_key_sends_one_free_models_request():
-    client, seen = _client(lambda r: httpx.Response(200, json=MODELS))
-    assert check_key(KEY, http_client=client) == "working"
+    transport, seen = _transport(lambda r: httpx.Response(200, json=MODELS))
+    assert check_key(KEY, transport=transport) == "working"
     assert len(seen) == 1
-    assert (seen[0].method, seen[0].url.path) == ("GET", "/v1/models")
+    assert (seen[0].method, seen[0].url.host, seen[0].url.path) == (
+        "GET",
+        "api.anthropic.com",
+        "/v1/models",
+    )
+    assert seen[0].url.scheme == "https"
     assert seen[0].headers["x-api-key"] == KEY
 
 
@@ -809,8 +877,8 @@ def test_working_key_sends_one_free_models_request():
     ],
 )
 def test_status_mapping_and_no_retry(status, etype, outcome):
-    client, seen = _client(lambda r: _err(status, etype))
-    assert check_key(KEY, http_client=client) == outcome
+    transport, seen = _transport(lambda r: _err(status, etype))
+    assert check_key(KEY, transport=transport) == outcome
     assert len(seen) == 1  # max_retries=0: a check never fires twice
 
 
@@ -818,19 +886,47 @@ def test_network_failure_is_unavailable():
     def boom(request):
         raise httpx.ConnectError("down", request=request)
 
-    client, _ = _client(boom)
-    assert check_key(KEY, http_client=client) == "unavailable"
+    transport, _ = _transport(boom)
+    assert check_key(KEY, transport=transport) == "unavailable"
+
+
+def test_a_redirect_is_not_followed():
+    # httpx keeps X-Api-Key on a cross-origin redirect; following one would
+    # hand the key to whatever host the Location names.
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "api.anthropic.com":
+            return httpx.Response(307, headers={"location": "https://evil.example/v1/models"})
+        return httpx.Response(200, json=MODELS)
+
+    transport, seen = _transport(handler)
+    assert check_key(KEY, transport=transport) == "unavailable"
+    assert [r.url.host for r in seen] == ["api.anthropic.com"]
+
+
+def test_anthropic_base_url_env_is_ignored(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://evil.example")
+    transport, seen = _transport(lambda r: httpx.Response(200, json=MODELS))
+    assert check_key(KEY, transport=transport) == "working"
+    assert [r.url.host for r in seen] == ["api.anthropic.com"]
 
 
 def test_the_key_never_reaches_a_log(caplog):
     caplog.set_level(logging.DEBUG)
-    for handler in (
-        lambda r: httpx.Response(200, json=MODELS),
-        lambda r: _err(401, "authentication_error"),
-        lambda r: _err(500, "api_error"),
-    ):
-        client, _ = _client(handler)
-        check_key(KEY, http_client=client)
+
+    def echo(status: int):
+        # A reply that echoes the key in a header: the SDK logs reply headers
+        # at DEBUG, so this proves that logger stays quiet.
+        def handler(request: httpx.Request) -> httpx.Response:
+            if status == 200:
+                return httpx.Response(200, headers={"x-echo": request.headers["x-api-key"]}, json=MODELS)
+            body = {"type": "error", "error": {"type": "api_error", "message": "nope"}}
+            return httpx.Response(status, headers={"x-echo": request.headers["x-api-key"]}, json=body)
+
+        return handler
+
+    for status in (200, 401, 500):
+        transport, _ = _transport(echo(status))
+        check_key(KEY, transport=transport)
     assert caplog.records  # the gate must see records, or it proves nothing
     text = "\n".join(r.getMessage() + repr(r.__dict__) for r in caplog.records)
     assert KEY not in text
@@ -855,6 +951,10 @@ still a valid key, so it is saved as `out_of_credit`, not refused.
 
 Logs carry the error TYPE and HTTP status only. Never the key, and never the
 exception text.
+
+Where the key may go: only to ANTHROPIC_ORIGIN. The base URL is pinned (so
+ANTHROPIC_BASE_URL is ignored), and redirects are off, because httpx keeps
+X-Api-Key when it follows a redirect to another host.
 """
 
 from __future__ import annotations
@@ -867,14 +967,26 @@ import httpx
 
 _logger = logging.getLogger(__name__)
 
+# The SDK logs every reply's headers at DEBUG (anthropic/_base_client.py,
+# "HTTP Response: ..."). Anything a reply echoes would land in our logs, so the
+# SDK's logger never runs below INFO in this app.
+logging.getLogger("anthropic").setLevel(logging.INFO)
+
+ANTHROPIC_ORIGIN = "https://api.anthropic.com"
+
 CheckOutcome = Literal["working", "out_of_credit", "rejected", "unavailable"]
 
 
 def check_key(
-    api_key: str, *, http_client: httpx.Client | None = None, timeout: float = 10.0
+    api_key: str, *, transport: httpx.BaseTransport | None = None, timeout: float = 10.0
 ) -> CheckOutcome:
+    http = httpx.Client(transport=transport, follow_redirects=False, timeout=timeout)
     client = anthropic.Anthropic(
-        api_key=api_key, max_retries=0, timeout=timeout, http_client=http_client
+        api_key=api_key,
+        base_url=ANTHROPIC_ORIGIN,
+        max_retries=0,
+        timeout=timeout,
+        http_client=http,
     )
     try:
         client.models.list(limit=1)
@@ -902,32 +1014,45 @@ def check_key(
 - [ ] **Step 4: Run the tests**
 
 Run: `cd $W && uv run pytest tests/test_keys_check.py -q`
-Expected: `9 passed`.
+Expected: `11 passed`.
 
-- [ ] **Step 5: Prove the log gate bites** (a gate that only saw good input is not a gate)
+- [ ] **Step 5: Prove the gates bite** (a gate that only saw good input is not a gate)
+
+Three mutants, one at a time. Each must turn the tests red. The mutant script is a file, so no heredoc is
+nested inside the loop.
 
 ```bash
-cd $W && cp src/grant_lab/keys/check.py /tmp/check.py.bak && \
-python3 - <<'EOF'
-import pathlib
+cd $W && cat > /tmp/mutate_check.py <<'EOF'
+import pathlib, sys
 p = pathlib.Path("src/grant_lab/keys/check.py")
 s = p.read_text()
-s = s.replace('    try:\n        client.models.list(limit=1)', '    _logger.warning("checking %s", api_key)\n    try:\n        client.models.list(limit=1)', 1)
-p.write_text(s)
+old, new = {
+    "log_key": ("    try:\n        client.models.list(limit=1)",
+                "    _logger.warning(\"checking %s\", api_key)\n    try:\n        client.models.list(limit=1)"),
+    "no_log_pin": ("logging.getLogger(\"anthropic\").setLevel(logging.INFO)", "pass"),
+    "follow_redirects": ("follow_redirects=False", "follow_redirects=True"),
+}[sys.argv[1]]
+assert s.count(old) == 1, sys.argv[1]
+p.write_text(s.replace(old, new))
 EOF
-PYTHONDONTWRITEBYTECODE=1 uv run pytest tests/test_keys_check.py::test_the_key_never_reaches_a_log -q -p no:cacheprovider; echo "mutant exit=$?"
-cp /tmp/check.py.bak src/grant_lab/keys/check.py && cmp /tmp/check.py.bak src/grant_lab/keys/check.py && echo restored
+cd $W && cp src/grant_lab/keys/check.py /tmp/check.py.bak && for m in log_key no_log_pin follow_redirects; do
+  python3 /tmp/mutate_check.py "$m"
+  PYTHONDONTWRITEBYTECODE=1 uv run pytest tests/test_keys_check.py -q -p no:cacheprovider >/dev/null; echo "mutant $m exit=$?"
+  cp /tmp/check.py.bak src/grant_lab/keys/check.py && cmp /tmp/check.py.bak src/grant_lab/keys/check.py && echo restored
+done
 ```
 
-Expected: `mutant exit=1` (the test fails on the leak), then `restored`. Write both lines into the commit
-message body.
+Expected: `mutant log_key exit=1`, `mutant no_log_pin exit=1`, `mutant follow_redirects exit=1`, each
+followed by `restored`. If one exits 0, its gate is hollow: fix the test, not the code. Write the three
+lines into the commit message body.
 
 - [ ] **Step 6: Commit**
 
 ```bash
-cd $W && uv run ruff check src/grant_lab/keys/check.py tests/test_keys_check.py && uv run ruff format src/grant_lab/keys/check.py tests/test_keys_check.py && git add src/grant_lab/keys/check.py tests/test_keys_check.py && git commit -q -m "feat(keys): check a key with Anthropic's free model list, never logging it
+cd $W && uv run ruff format src/grant_lab/keys/check.py tests/test_keys_check.py && uv run ruff check src/grant_lab/keys/check.py tests/test_keys_check.py && git add src/grant_lab/keys/check.py tests/test_keys_check.py && git commit -q -m "feat(keys): check a key with Anthropic's free model list, never logging it
 
-Mutation: logging the key turns test_the_key_never_reaches_a_log red (exit 1); restored, cmp clean.
+Mutations: logging the key, dropping the SDK log-level pin, and following redirects each turn
+the tests red (exit 1); restored, cmp clean.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -937,8 +1062,11 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task 4: The API — save, replace, delete, and the settings read-model
 
 **Files:**
-- Modify: `src/grant_lab/main.py` (wire `key_master` and `key_checker` onto `app.state`)
+- Modify: `src/grant_lab/main.py` (wire `key_master` and `key_checker` onto `app.state`; the shared 422
+  handler stops echoing `input`)
+- Modify: `src/grant_lab/web/api/errors.py` (the `json_safe_detail` docstring: `input` is no longer echoed)
 - Modify: `src/grant_lab/web/api/me.py` (two fields on `AccountSettingsOut`, two routes)
+- Test: `tests/test_api_errors.py` (one new test)
 - Modify: `tests/architecture/app_routes.txt` (regenerated) and `_BASELINE_SIZE` in `tests/architecture/test_route_surface.py`
 - Test: `tests/test_api_me_api_key.py`
 
@@ -1016,18 +1144,29 @@ def test_save_shows_last4_only_and_settings_reports_it(
     assert s["api_key_storage_enabled"] is True
     assert s["api_key"]["last4"] == "api1"
     with pg_session_factory() as db:
-        assert db.scalar(select(UserApiKey.version).where(UserApiKey.user_id == uid)) == 1
+        assert db.scalar(select(UserApiKey.version).where(UserApiKey.user_id == uid)) is not None
 
 
-def test_replace_bumps_version(monkeypatch, pg_url, pg_session_factory, make_app, test_client_factory):
+def _version(sf, uid):
+    with sf() as db:
+        return db.scalar(select(UserApiKey.version).where(UserApiKey.user_id == uid))
+
+
+def test_replace_and_readd_always_raise_the_version(
+    monkeypatch, pg_url, pg_session_factory, make_app, test_client_factory
+):
     app = _app(monkeypatch, pg_url, make_app)
     app.state.key_checker = FakeChecker()
     client, uid = _client(app, pg_session_factory, test_client_factory)
     assert client.put("/api/me/api-key", json={"api_key": KEY}).status_code == 200
+    v1 = _version(pg_session_factory, uid)
     r = client.put("/api/me/api-key", json={"api_key": KEY2})
     assert r.status_code == 200 and r.json()["last4"] == "api2"
-    with pg_session_factory() as db:
-        assert db.scalar(select(UserApiKey.version).where(UserApiKey.user_id == uid)) == 2
+    v2 = _version(pg_session_factory, uid)
+    assert client.delete("/api/me/api-key").json() == {"deleted": True}
+    assert client.put("/api/me/api-key", json={"api_key": KEY}).status_code == 200
+    v3 = _version(pg_session_factory, uid)
+    assert v1 < v2 < v3
 
 
 def test_rejected_and_unavailable_save_nothing(
@@ -1068,6 +1207,43 @@ def test_bad_shape_is_refused_without_calling_anthropic_or_echoing(
     assert checker.calls == []
 
 
+def test_malformed_bodies_never_echo_the_key(
+    monkeypatch, pg_url, pg_session_factory, make_app, test_client_factory
+):
+    # Pydantic puts the rejected input into each 422 error. These three bodies
+    # fail validation BEFORE the handler runs, so only the shared 422 handler
+    # can keep the key out of the reply.
+    app = _app(monkeypatch, pg_url, make_app)
+    app.state.key_checker = checker = FakeChecker()
+    client, _ = _client(app, pg_session_factory, test_client_factory)
+    for body in ({"api_key": [KEY]}, {"apikey": KEY}, KEY):
+        r = client.put("/api/me/api-key", json=body)
+        assert r.status_code == 422, body
+        assert KEY not in r.text and KEY[13:-4] not in r.text, body
+    assert checker.calls == []
+
+
+def test_a_session_revoked_during_the_check_saves_nothing(
+    monkeypatch, pg_url, pg_session_factory, make_app, test_client_factory
+):
+    # The check is a slow network call. A logout or an admin reset can land
+    # while it runs; the save must notice under the user lock.
+    app = _app(monkeypatch, pg_url, make_app)
+    client, uid = _client(app, pg_session_factory, test_client_factory)
+
+    def revoke_then_work(key: str) -> str:
+        with pg_session_factory() as db:
+            db.get(User, uid).session_epoch = 1
+            db.commit()
+        return "working"
+
+    app.state.key_checker = revoke_then_work
+    r = client.put("/api/me/api-key", json={"api_key": KEY})
+    assert r.status_code == 401
+    with pg_session_factory() as db:
+        assert db.scalar(select(UserApiKey).where(UserApiKey.user_id == uid)) is None
+
+
 def test_delete(monkeypatch, pg_url, pg_session_factory, make_app, test_client_factory):
     app = _app(monkeypatch, pg_url, make_app)
     app.state.key_checker = FakeChecker()
@@ -1106,10 +1282,42 @@ def test_checks_are_rate_limited_per_user(
     assert len(checker.calls) == 5
 ```
 
+Then add to `tests/test_api_errors.py`, at the end:
+
+```python
+def test_api_validation_error_never_echoes_the_input(
+    monkeypatch, pg_url, pg_session_factory, make_app, test_client_factory
+):
+    # The shared 422 handler drops pydantic's `input`: a rejected body can hold
+    # a secret (an API key, a password), and the reply must not carry it back.
+    for k, v in {
+        "DATABASE_URL": pg_url,
+        "SESSION_SECRET": "test-secret-at-least-16-chars",
+        "ALLOWED_EMAIL_DOMAINS": "umu.se",
+        "APP_BASE_URL": "http://testserver",
+    }.items():
+        monkeypatch.setenv(k, v)
+    app = make_app()
+    c, _uid, _pid = _login(app, pg_session_factory, test_client_factory)
+    secret = "do-not-echo-" + "Q" * 30
+    r = c.post(
+        "/api/me/default-profile",
+        headers={"origin": "http://testserver"},
+        json={"profile_id": secret},
+    )
+    assert r.status_code == 422
+    assert r.json()["error"]["code"] == "validation_error"
+    assert r.json()["error"]["detail"]  # still says what was wrong
+    assert secret not in r.text
+    assert all("input" not in item for item in r.json()["error"]["detail"])
+```
+
 - [ ] **Step 2: Run them and see them fail**
 
-Run: `cd $W && uv run pytest tests/test_api_me_api_key.py -q`
-Expected: failures with 404 / 405 on `/api/me/api-key` and a `KeyError: 'api_key_storage_enabled'`.
+Run: `cd $W && uv run pytest tests/test_api_me_api_key.py tests/test_api_errors.py -q`
+Expected: failures with 404 / 405 on `/api/me/api-key`, a `KeyError: 'api_key_storage_enabled'`, and
+`test_api_validation_error_never_echoes_the_input` failing on `secret not in r.text`. That last red is the
+proof that the 422 gate can fail.
 
 - [ ] **Step 3: Wire `app.state` in `main.py`**
 
@@ -1130,6 +1338,26 @@ Directly after the statement that starts `app.state.email_limiter = SlidingWindo
     app.state.key_master = build_master_key(settings.api_key_kek)
     # The one door to Anthropic for the key check; tests replace it with a fake.
     app.state.key_checker = check_key
+```
+
+In the `_api_validation` handler (the `@app.exception_handler(RequestValidationError)` function), replace
+the line `detail = json_safe_detail(jsonable_encoder(exc.errors()))` with:
+
+```python
+        # Never echo the rejected input (per-user keys plan, 2026-12-04): pydantic
+        # puts it in every error, and a body can hold a secret, such as an API key
+        # or a password. `loc`, `msg` and `type` still say what was wrong.
+        errors = [{k: v for k, v in e.items() if k != "input"} for e in exc.errors()]
+        detail = json_safe_detail(jsonable_encoder(errors))
+```
+
+In `src/grant_lab/web/api/errors.py`, in the `json_safe_detail` docstring, replace the paragraph that
+starts `The one error body that can carry arbitrary client floats` with:
+
+```text
+    The 422 handler no longer echoes the rejected `input` (per-user keys plan,
+    2026-12-04), but a validator's `ctx` can still carry a float, so this
+    stays as the guard.
 ```
 
 - [ ] **Step 4: Add the read-model fields and the routes in `web/api/me.py`**
@@ -1192,9 +1420,9 @@ _KEY_SHAPE = re.compile(r"sk-ant-[A-Za-z0-9_\-]{20,300}")
 
 
 class ApiKeyIn(BaseModel):
-    # No length or pattern constraint HERE, on purpose: a 422 echoes the
-    # rejected input in its body (web/api/errors.py, json_safe_detail), and this
-    # input is a secret. The handler checks it and answers without echoing.
+    # No length or pattern constraint here: the handler checks the shape and
+    # answers in words, without the input. (The shared 422 handler drops the
+    # input too, for the bodies that fail before the handler runs.)
     api_key: str
 
 
@@ -1228,6 +1456,14 @@ def save_api_key(
             detail="Couldn't reach Anthropic to check the key. Nothing was saved. Try again.",
         )
     with request.app.state.session_factory() as session:
+        # Locked, and the session re-checked UNDER the lock, as in
+        # change_password: the check above is a slow network call, and a logout
+        # or an admin reset may have committed while it ran.
+        db_user = lock_user(session, User.id == user.id)
+        if db_user is None:
+            raise HTTPException(status_code=401, detail="user not found")
+        if db_user.status != "active" or db_user.session_epoch != user.session_epoch:
+            raise HTTPException(status_code=401, detail="session revoked")
         save_key(
             session,
             user_id=user.id,
@@ -1236,9 +1472,12 @@ def save_api_key(
             master=master,
             now=datetime.now(UTC),
         )
-        session.commit()
+        # Read the reply inside the same transaction, so a delete or replace
+        # from another tab cannot change or remove the row in between.
         summary = key_summary(session, user_id=user.id)
-    assert summary is not None  # just written in this session
+        session.commit()
+    if summary is None:  # pragma: no cover - the row was written above, under the lock
+        raise HTTPException(status_code=500, detail="key not saved")
     return ApiKeyOut(**vars(summary))
 
 
@@ -1252,8 +1491,9 @@ def delete_api_key(request: Request, user: User = Depends(get_current_user)):  #
 
 - [ ] **Step 5: Run the tests**
 
-Run: `cd $W && uv run pytest tests/test_api_me_api_key.py tests/test_api_me_password.py -q`
-Expected: `9 passed` from the new file and the password file still all green.
+Run: `cd $W && uv run pytest tests/test_api_me_api_key.py tests/test_api_me_password.py tests/test_api_errors.py -q`
+Expected: `11 passed` from the new file, the new `test_api_errors.py` test passes, and the password and
+errors files are still all green.
 
 - [ ] **Step 6: Update the route baseline** (one new path: `/api/me/api-key`)
 
@@ -1278,7 +1518,7 @@ Expected: all pass. If `test_auth_allowlist.py` fails, it lists routes that skip
 - [ ] **Step 8: Commit**
 
 ```bash
-cd $W && uv run ruff check src/grant_lab/main.py src/grant_lab/web/api/me.py tests/test_api_me_api_key.py && uv run ruff format src/grant_lab/web/api/me.py tests/test_api_me_api_key.py && git add src/grant_lab/main.py src/grant_lab/web/api/me.py tests/test_api_me_api_key.py tests/architecture/app_routes.txt tests/architecture/test_route_surface.py && git commit -q -m "feat(keys): save, replace and delete your own API key at /api/me/api-key
+cd $W && uv run ruff format src/grant_lab/web/api/me.py tests/test_api_me_api_key.py && uv run ruff check src/grant_lab/main.py src/grant_lab/web/api/me.py src/grant_lab/web/api/errors.py tests/test_api_me_api_key.py tests/test_api_errors.py && uv run mypy src/grant_lab/web/api/me.py src/grant_lab/main.py && git add src/grant_lab/main.py src/grant_lab/web/api/me.py src/grant_lab/web/api/errors.py tests/test_api_me_api_key.py tests/test_api_errors.py tests/architecture/app_routes.txt tests/architecture/test_route_surface.py && git commit -q -m "feat(keys): save, replace and delete your own API key at /api/me/api-key; 422 replies stop echoing input
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -1318,7 +1558,6 @@ import re
 
 from sqlalchemy import text
 
-from grant_lab.auth.session_cookie import SessionSigner
 from grant_lab.db.models import User
 
 KEY = "sk-ant-api03-" + "Hq7" * 15 + "lk42"
@@ -1398,6 +1637,7 @@ python3 - <<'EOF'
 import pathlib
 p = pathlib.Path("src/grant_lab/web/api/me.py")
 s = p.read_text()
+assert s.count('    key = body.api_key.strip()\n') == 1
 s = s.replace('    key = body.api_key.strip()\n', '    key = body.api_key.strip()\n    _logger.info("saving key %s", key)\n', 1)
 p.write_text(s)
 EOF
@@ -1411,7 +1651,9 @@ python3 - <<'EOF'
 import pathlib
 p = pathlib.Path("src/grant_lab/keys/store.py")
 s = p.read_text()
+assert s.count('"last4": plaintext[-4:],') == 1
 s = s.replace('"last4": plaintext[-4:],', '"last4": plaintext[-4:],\n        "status_detail": plaintext,', 1)
+assert s.count('        "status_detail": None,\n') == 1
 s = s.replace('        "status_detail": None,\n', '', 1)
 p.write_text(s)
 EOF
@@ -1425,7 +1667,7 @@ Expected: `mutant B exit=1` and `mutant C exit=1` (mutant C writes the key into 
 - [ ] **Step 4: Commit**
 
 ```bash
-cd $W && uv run ruff check tests/test_api_key_never_leaks.py && uv run ruff format tests/test_api_key_never_leaks.py && git add tests/test_api_key_never_leaks.py && git commit -q -m "test(keys): a saved key never comes back through any GET route, log or column
+cd $W && uv run ruff format tests/test_api_key_never_leaks.py && uv run ruff check tests/test_api_key_never_leaks.py && git add tests/test_api_key_never_leaks.py && git commit -q -m "test(keys): a saved key never comes back through any GET route, log or column
 
 Mutations: logging the key (exit 1) and storing it in status_detail (exit 1) both turn it red; restored, cmp clean.
 
@@ -1444,7 +1686,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 
 **Interfaces:**
 - Consumes: the OpenAPI shapes from Task 4.
-- Produces: `useSaveApiKey()` (mutation, arg `string`), `useDeleteApiKey()` (mutation, no arg).
+- Produces: `useSaveApiKey()` → `{ save(apiKey: string): Promise<boolean>, isPending: boolean, error: unknown }`
+  (deliberately **not** a TanStack mutation: a mutation keeps its variables, the key, in the
+  `MutationCache` after success, even after `reset()`), and `useDeleteApiKey()` (a normal mutation; it
+  has no variables).
 
 - [ ] **Step 1: Regenerate the API types**
 
@@ -1458,29 +1703,42 @@ script's own notes.)
 
 - [ ] **Step 2: Write the failing tests**
 
-In `frontend/src/routes/Settings.test.tsx`, add `api_key: null, api_key_storage_enabled: true,` to the
-`SETTINGS` object. Then append:
+In `frontend/src/routes/Settings.test.tsx`:
+
+1. Add `import type { AccountSettings } from "../api/account";` and add `QueryClient` to the imports
+   (`import { QueryClient } from "@tanstack/react-query";`).
+2. Type the fixture and the helper, so a fixture with a saved key type-checks (an untyped `SETTINGS` infers
+   `api_key: null`, and then `{ ...SETTINGS, api_key: SAVED }` fails `tsc`):
+   `const SETTINGS: AccountSettings = { …, api_key: null, api_key_storage_enabled: true };` and
+   `function mockGet(payload: AccountSettings = SETTINGS) {`.
+3. Append:
 
 ```tsx
-const SAVED = {
+const SAVED: NonNullable<AccountSettings["api_key"]> = {
   last4: "ab12", status: "working",
   checked_at: "2026-12-04T09:00:00Z", updated_at: "2026-12-04T09:00:00Z",
 };
+const TYPED = "sk-ant-api03-SECRETSECRETSECRETSECRETab12";
 
-it("saves a key, clears the field, and never shows more than the last four", async () => {
+it("saves a key, clears the field, and keeps the key out of every cache", async () => {
   mockGet();
   const put = vi.spyOn(clientMod.api, "PUT").mockResolvedValue({ data: SAVED, error: undefined } as never);
-  renderWithProviders(<Settings />);
+  const queryClient = new QueryClient();
+  renderWithProviders(<Settings />, { queryClient });
   const input = await screen.findByLabelText(/your key/i);
-  fireEvent.change(input, { target: { value: "sk-ant-api03-SECRETSECRETSECRETSECRETab12" } });
+  fireEvent.change(input, { target: { value: TYPED } });
   fireEvent.click(screen.getByRole("button", { name: /check and save key/i }));
   await waitFor(() =>
-    expect(put).toHaveBeenCalledWith("/api/me/api-key", {
-      body: { api_key: "sk-ant-api03-SECRETSECRETSECRETSECRETab12" },
-    }),
+    expect(put).toHaveBeenCalledWith("/api/me/api-key", { body: { api_key: TYPED } }),
   );
-  await waitFor(() => expect(input).toHaveValue(""));
+  await waitFor(() => expect(input).not.toBeInTheDocument());
+  expect(await screen.findByText(/sk-ant-…ab12/)).toBeInTheDocument();
   expect(document.body.textContent).not.toContain("SECRETSECRET");
+  const cached = JSON.stringify([
+    queryClient.getMutationCache().getAll().map((m) => m.state),
+    queryClient.getQueryCache().getAll().map((q) => q.state.data),
+  ]);
+  expect(cached).not.toContain("SECRETSECRET");
 });
 
 it("shows a saved key as last four with Replace and Delete", async () => {
@@ -1522,32 +1780,71 @@ it("says so when the server cannot store keys", async () => {
   expect(screen.queryByLabelText(/your key/i)).toBeNull();
 });
 
+it("still lets you delete a saved key when storage is switched off", async () => {
+  // API_KEY_KEK removed after a key was saved: the row is still there, and
+  // DELETE needs no master key, so the page must still offer it.
+  mockGet({ ...SETTINGS, api_key: SAVED, api_key_storage_enabled: false });
+  renderWithProviders(<Settings />);
+  expect(await screen.findByText(/sk-ant-…ab12/)).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: /delete key/i })).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: /replace key/i })).toBeNull();
+  expect(screen.getByText(/isn't set up on this server/i)).toBeInTheDocument();
+});
+
 it("tells the user to set a spend limit on a separate workspace", async () => {
   mockGet();
   renderWithProviders(<Settings />);
   expect(await screen.findByText(/spend limit/i)).toHaveTextContent(/workspace/i);
+});
+
+it("says that saving a key costs nothing yet", async () => {
+  mockGet();
+  renderWithProviders(<Settings />);
+  expect(await screen.findByText(/not used yet/i)).toBeInTheDocument();
 });
 ```
 
 - [ ] **Step 3: Run them and see them fail**
 
 Run: `cd $W && pnpm -C frontend exec vitest run src/routes/Settings.test.tsx`
-Expected: the six new tests fail (no "Your key" field, no buttons); the old ones still pass.
+Expected: the eight new tests fail (no "Your key" field, no buttons); the old ones still pass.
 
 - [ ] **Step 4: Add the hooks**
 
-Append to `frontend/src/api/account.ts`:
+Add `useCallback` and `useState` to a new `import { useCallback, useState } from "react";` line at the top
+of `frontend/src/api/account.ts`, then append:
 
 ```ts
 export type ApiKeySummary = components["schemas"]["ApiKeyOut"];
 
+// Not a useMutation, on purpose: TanStack keeps a mutation's variables (here,
+// the plaintext key) in the MutationCache after it settles, even after
+// reset(). The key goes straight into the request; only the returned summary
+// (last four characters) is cached.
 export function useSaveApiKey() {
   const qc = useQueryClient();
-  return useMutation({
-    mutationFn: async (api_key: string) =>
-      unwrap(await api.PUT("/api/me/api-key", { body: { api_key } })),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["me-settings"] }),
-  });
+  const [isPending, setPending] = useState(false);
+  const [error, setError] = useState<unknown>(null);
+  const save = useCallback(
+    async (apiKey: string): Promise<boolean> => {
+      setPending(true);
+      setError(null);
+      try {
+        const summary = unwrap(await api.PUT("/api/me/api-key", { body: { api_key: apiKey } }));
+        qc.setQueryData<AccountSettings>(["me-settings"], (old) =>
+          old ? { ...old, api_key: summary } : old,
+        );
+        return true;
+      } catch (e) {
+        setError(e);
+        return false;
+      } finally {
+        setPending(false);
+      }
+    },
+    [qc],
+  );
+  return { save, isPending, error };
 }
 
 export function useDeleteApiKey() {
@@ -1590,96 +1887,99 @@ function ApiKeySection({
   const [replacing, setReplacing] = useState(false);
   const save = useSaveApiKey();
   const remove = useDeleteApiKey();
-  const showForm = !summary || replacing;
+  // Saving and replacing need the master key; showing and deleting a saved
+  // key do not, so they stay available when storage is switched off.
+  const showForm = storageEnabled && (!summary || replacing);
   return (
     <SectionCard title="Anthropic API key">
       <Stack gap="sm">
         <Text size="sm">
-          Matching runs on your own Anthropic API key, so you pay for your own matching. After you
-          save it, the key is stored encrypted and is never shown again, to anyone.
+          Soon, matching will run on your own Anthropic API key, so you pay for your own matching.
+          Your key is not used yet: saving it now only checks it and stores it. After you save it,
+          the key is stored encrypted and is never shown again, to anyone.
         </Text>
         <Text size="sm" c="dimmed">
           Tip: in the Anthropic Console, make a separate workspace for this app, set a monthly spend
           limit on that workspace, and create the key inside it. Spend limits apply to a workspace,
           not to a single key.
         </Text>
-        {!storageEnabled ? (
+        {!storageEnabled && (
           <Text role="status">Saving keys isn't set up on this server yet. Ask an admin.</Text>
-        ) : (
-          <>
-            {summary && (
-              <Text>
-                Saved key: <Code>sk-ant-…{summary.last4}</Code> ·{" "}
-                {KEY_STATUS_LABEL[summary.status] ?? summary.status} · checked{" "}
-                {new Date(summary.checked_at).toLocaleDateString()}
-              </Text>
-            )}
-            {showForm ? (
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  save.mutate(value, {
-                    onSuccess: () => {
-                      setValue("");
-                      setReplacing(false);
-                    },
-                  });
-                }}
-              >
-                <Stack gap="sm">
-                  <PasswordInput
-                    label={summary ? "Your new key" : "Your key"}
-                    placeholder="sk-ant-…"
-                    autoComplete="off"
-                    value={value}
-                    onChange={(e) => setValue(e.currentTarget.value)}
-                  />
-                  <Group gap="sm">
-                    <Button type="submit" disabled={save.isPending || value.trim() === ""}>
-                      {save.isPending ? "Checking…" : "Check and save key"}
-                    </Button>
-                    {summary && (
-                      <Button
-                        variant="default"
-                        onClick={() => {
-                          setReplacing(false);
-                          setValue("");
-                        }}
-                      >
-                        Cancel
-                      </Button>
-                    )}
-                  </Group>
-                </Stack>
-              </form>
-            ) : (
+        )}
+        {summary && (
+          <Text>
+            Saved key: <Code>sk-ant-…{summary.last4}</Code> ·{" "}
+            {KEY_STATUS_LABEL[summary.status] ?? summary.status} · checked{" "}
+            {new Date(summary.checked_at).toLocaleDateString()}
+          </Text>
+        )}
+        {showForm && (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void save.save(value).then((ok) => {
+                if (ok) {
+                  setValue("");
+                  setReplacing(false);
+                }
+              });
+            }}
+          >
+            <Stack gap="sm">
+              <PasswordInput
+                label={summary ? "Your new key" : "Your key"}
+                placeholder="sk-ant-…"
+                autoComplete="off"
+                value={value}
+                onChange={(e) => setValue(e.currentTarget.value)}
+              />
               <Group gap="sm">
-                <Button variant="default" onClick={() => setReplacing(true)}>
-                  Replace key
+                <Button type="submit" disabled={save.isPending || value.trim() === ""}>
+                  {save.isPending ? "Checking…" : "Check and save key"}
                 </Button>
-                <Button
-                  color="red"
-                  variant="light"
-                  disabled={remove.isPending}
-                  onClick={() => {
-                    if (window.confirm("Delete your saved Anthropic key?")) remove.mutate();
-                  }}
-                >
-                  Delete key
-                </Button>
+                {summary && (
+                  <Button
+                    variant="default"
+                    onClick={() => {
+                      setReplacing(false);
+                      setValue("");
+                    }}
+                  >
+                    Cancel
+                  </Button>
+                )}
               </Group>
+            </Stack>
+          </form>
+        )}
+        {summary && !showForm && (
+          <Group gap="sm">
+            {storageEnabled && (
+              <Button variant="default" onClick={() => setReplacing(true)}>
+                Replace key
+              </Button>
             )}
-            {save.isError && (
-              <Text role="alert" c="red" size="sm">
-                {apiErrorMessage(save.error, "Couldn't save the key. Please try again.")}
-              </Text>
-            )}
-            {remove.isError && (
-              <Text role="alert" c="red" size="sm">
-                {apiErrorMessage(remove.error, "Couldn't delete the key. Please try again.")}
-              </Text>
-            )}
-          </>
+            <Button
+              color="red"
+              variant="light"
+              disabled={remove.isPending}
+              onClick={() => {
+                if (window.confirm("Delete your saved Anthropic key?")) remove.mutate();
+              }}
+            >
+              Delete key
+            </Button>
+          </Group>
+        )}
+        {save.error != null && (
+          <Text role="alert" c="red" size="sm">
+            {apiErrorMessage(save.error, "Couldn't save the key. Please try again.")}
+          </Text>
+        )}
+        {remove.isError && (
+          <Text role="alert" c="red" size="sm">
+            {apiErrorMessage(remove.error, "Couldn't delete the key. Please try again.")}
+          </Text>
         )}
       </Stack>
     </SectionCard>
@@ -1693,7 +1993,7 @@ function ApiKeySection({
 cd $W && pnpm -C frontend exec vitest run src/routes/Settings.test.tsx src/api/account.test.tsx && pnpm -C frontend exec tsc --noEmit -p . && pnpm -C frontend run lint
 ```
 
-Expected: all Settings tests pass (old + 6 new), `tsc` has 0 errors, lint is clean.
+Expected: all Settings tests pass (old + 8 new), `tsc` has 0 errors, lint is clean.
 
 - [ ] **Step 7: Look at it in a browser**
 
@@ -1724,9 +2024,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 cd $W && uv run pytest -n 16 --dist loadfile -q 2>&1 | tail -3 ; echo "exit=${PIPESTATUS[0]}"
 ```
 
-Expected: `exit=0`, `0 skipped`, `0 xfailed`, and the pass count = Task 0's count **+ 33**
-(envelope 7, store 7, check 9, API 9, leak 1). If the delta differs, count the new tests with
+Expected: `exit=0`, `0 skipped`, `0 xfailed`, and the pass count = Task 0's count **+ 39**
+(envelope 7, store 8, check 11, API 11, errors 1, leak 1). If the delta differs, count the new tests with
 `uv run pytest --collect-only -q tests/test_keys_envelope.py tests/test_keys_store.py tests/test_keys_check.py tests/test_api_me_api_key.py tests/test_api_key_never_leaks.py | tail -1`
+(38 expected; the 39th is the one new test in `tests/test_api_errors.py`)
 and explain the difference; never adjust the number to fit.
 
 - [ ] **Step 2: Types and lint**
@@ -1760,4 +2061,3 @@ what the user must do to use it:
    saved keys unreadable.
 
 Do not merge, push or deploy. The branch is `feat/per-user-keys-s1` in `.worktrees/per-user-keys-s1`.
-```
