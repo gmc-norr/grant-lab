@@ -256,3 +256,72 @@ class ProfileExcludedSource(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
+
+
+class ProfileHandoverOffer(Base):
+    """An owner's offer to hand one profile to another user.
+
+    Per-user keys spec, Part 3 "Handing a profile over": ownership, and with it
+    who pays for the profile's matching, moves only when the recipient
+    accepts. While an offer is `open`, nothing about the profile changes.
+
+    `from_user_id` is the owner when the offer was made: the person who keeps
+    paying until it is accepted. `offered_by_user_id` is who clicked: the
+    owner, or an admin acting for an owner who can no longer log in.
+
+    At most one `open` offer per profile (the partial unique index). Every
+    write to a row here first takes the PROFILE row's lock (web/api/profiles.py,
+    `_profile_for_edit` and `_open_offer_for_recipient`), so an accept, a
+    withdraw and a decline on one profile run one at a time.
+    """
+
+    __tablename__ = "profile_handover_offers"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('open','accepted','declined','withdrawn')",
+            name="ck_profile_handover_offers_status",
+        ),
+        CheckConstraint(
+            "from_user_id <> to_user_id", name="ck_profile_handover_offers_not_to_self"
+        ),
+        CheckConstraint(
+            "(status = 'open') = (resolved_at IS NULL)",
+            name="ck_profile_handover_offers_resolved_at",
+        ),
+        Index("ix_profile_handover_offers_profile_id", "profile_id"),
+        Index(
+            "uq_profile_handover_offers_one_open",
+            "profile_id",
+            unique=True,
+            postgresql_where=text("status = 'open'"),
+        ),
+        Index(
+            "ix_profile_handover_offers_open_by_recipient",
+            "to_user_id",
+            postgresql_where=text("status = 'open'"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    profile_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("profiles.id", ondelete="CASCADE"), nullable=False
+    )
+    from_user_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    to_user_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    offered_by_user_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    keep_read_access: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    status: Mapped[str] = mapped_column(
+        Text, nullable=False, default="open", server_default=text("'open'")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

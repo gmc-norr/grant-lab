@@ -22,6 +22,7 @@ Read this before claiming two tables share, or do not share, a rule.
 | `claim_analysis_jobs` (parked) | `uq_claim_analysis_jobs_ws_sha_queued` | workspace_id, section_sha | `status = 'queued'` |
 | `coherence_jobs` (parked) | `uq_coherence_jobs_active` | workspace_id | `status IN ('queued','running')` |
 | `evaluator_jobs` (parked) | `uq_evaluator_jobs_active` | workspace_id | `status IN ('queued','running')` |
+| `profile_handover_offers` | `uq_profile_handover_offers_one_open` | profile_id | `status = 'open'` |
 | `profiles` | `uq_profiles_active_owner_name` | created_by, name | `is_active = true` |
 | `ranking_jobs` | `uq_ranking_jobs_active_pair` | call_id, profile_id | `status IN ('pending', 'running')` |
 | `references` (parked) | `uq_references_workspace_citekey` | workspace_id, citekey | `citekey IS NOT NULL` |
@@ -31,11 +32,12 @@ Read this before claiming two tables share, or do not share, a rule.
 | `users` | `uq_users_oidc_identity` | oidc_iss, oidc_sub | `oidc_sub IS NOT NULL` |
 | `workspace_events` (parked) | `uq_workspace_events_rubric_initialized` | workspace_id | `kind = 'rubric_initialized'` |
 
-**12 partial unique indexes across 12 tables, 9 distinct predicates.**
+**13 partial unique indexes across 13 tables, 10 distinct predicates.**
 
 - `status IN ('queued','running')` — 4 table(s): coherence_jobs, evaluator_jobs, review_runs, uncited_claims_jobs
 - `oidc_sub IS NOT NULL` — 1 table(s): users
 - `is_active = true` — 1 table(s): profiles
+- `status = 'open'` — 1 table(s): profile_handover_offers
 - `status IN ('pending', 'running')` — 1 table(s): ranking_jobs
 - `status = 'running'` — 1 table(s): turn_jobs
 - `status IN ('queued', 'running')` — 1 table(s): attachment_jobs
@@ -45,7 +47,7 @@ Read this before claiming two tables share, or do not share, a rule.
 
 ## Tables
 
-50 mapped tables, 31 of them parked.
+51 mapped tables, 31 of them parked.
 
 | table | class | cols | FKs | CHECKs | indexes |
 |---|---|---|---|---|---|
@@ -77,6 +79,7 @@ Read this before claiming two tables share, or do not share, a rule.
 | `phase_approvals` (parked) | `PhaseApproval` | 6 | 2 | 1 | 1 |
 | `profile_bootstrap_jobs` | `ProfileBootstrapJob` | 11 | 1 | 1 | 0 |
 | `profile_excluded_sources` | `ProfileExcludedSource` | 3 | 2 | 0 | 0 |
+| `profile_handover_offers` | `ProfileHandoverOffer` | 9 | 4 | 3 | 3 |
 | `profile_viewers` | `ProfileViewer` | 3 | 2 | 0 | 0 |
 | `profiles` | `Profile` | 16 | 2 | 4 | 2 |
 | `proposed_changes` (parked) | `ProposedChange` | 19 | 4 | 4 | 2 |
@@ -115,6 +118,8 @@ Every CHECK constraining a `status`- or `state`-like column. Divergence here is 
 | `evaluator_jobs` (parked) | `ck_evaluator_jobs_status` | `status IN ('queued','running','completed','failed')` |
 | `llm_spend` (parked) | `ck_llm_spend_status` | `status IN ('ok','failed','timeout')` |
 | `profile_bootstrap_jobs` | `ck_profile_bootstrap_jobs_status` | `status IN ('queued','running','done','failed')` |
+| `profile_handover_offers` | `ck_profile_handover_offers_status` | `status IN ('open','accepted','declined','withdrawn')` |
+| `profile_handover_offers` | `ck_profile_handover_offers_resolved_at` | `(status = 'open') = (resolved_at IS NULL)` |
 | `proposed_changes` (parked) | `ck_proposed_changes_status` | `status IN ('pending','accepted','rejected','superseded','stale')` |
 | `references` (parked) | `ck_references_text_status` | `text_status IN ('pending','running','done','failed','skipped')` |
 | `references` (parked) | `ck_references_outline_status` | `outline_status IN ('pending','running','done','failed','skipped')` |
@@ -161,6 +166,7 @@ Every CHECK constraining a `status`- or `state`-like column. Divergence here is 
 | `phase_approvals` (parked) | `workspace_id` → `workspaces.id` (CASCADE)<br>`approving_user_id` → `users.id` (RESTRICT) |
 | `profile_bootstrap_jobs` | `profile_id` → `profiles.id` (CASCADE) |
 | `profile_excluded_sources` | `profile_id` → `profiles.id` (CASCADE)<br>`source_id` → `sources.id` (CASCADE) |
+| `profile_handover_offers` | `profile_id` → `profiles.id` (CASCADE)<br>`from_user_id` → `users.id` (CASCADE)<br>`to_user_id` → `users.id` (CASCADE)<br>`offered_by_user_id` → `users.id` (SET NULL) |
 | `profile_viewers` | `profile_id` → `profiles.id` (CASCADE)<br>`user_id` → `users.id` (CASCADE) |
 | `profiles` | `parent_profile_id` → `profiles.id` (SET NULL)<br>`created_by` → `users.id` (RESTRICT) |
 | `proposed_changes` (parked) | `workspace_id` → `workspaces.id` (CASCADE)<br>`triggering_turn_id` → `chat_turns.id` (SET NULL)<br>`created_by` → `users.id` (SET NULL)<br>`resolved_by` → `users.id` (SET NULL) |
