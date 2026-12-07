@@ -150,6 +150,13 @@ DELEGATION_PINS: dict[str, str] = {
     # the predicate -- but it must still gate on _profile_for_edit, the same
     # shape as the other four sharing operations above.
     "web/api/profiles.py::transfer_profile_owner": "_profile_for_edit",
+    # Handover as offer-and-accept (per-user keys slice 3, 2026-12-07). The
+    # owner's two routes gate on _profile_for_edit like the other sharing
+    # operations. The recipient's accept route is NOT pinned here: its caller
+    # may not be able to read the profile yet, so its authority is the open
+    # offer addressed to them, not the read rule.
+    "web/api/profiles.py::offer_profile": "_profile_for_edit",
+    "web/api/profiles.py::withdraw_profile_offer": "_profile_for_edit",
 }
 
 # The pin sets, written out a SECOND time as literals. Deliberate duplication:
@@ -184,6 +191,8 @@ EXPECTED_DELEGATION_PINS = frozenset(
         "web/api/calls.py::save_call",
         "web/api/calls.py::get_decision_counts",
         "web/api/profiles.py::transfer_profile_owner",
+        "web/api/profiles.py::offer_profile",
+        "web/api/profiles.py::withdraw_profile_offer",
     }
 )
 

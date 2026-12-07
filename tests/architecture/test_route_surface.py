@@ -144,8 +144,9 @@ def test_leftover_edition_settings_change_nothing(make_app, monkeypatch, _base_e
 # 2026-12-04, per-user keys slice 1: 51 -> 52 (+/api/me/api-key).
 # 2026-12-04, per-user keys slice 2: 52 -> 54 (+/api/profiles/{profile_id}/funders,
 # +…/funders/{slug}).
+# 2026-12-07, per-user keys slice 3, Task 2: 54 -> 55 (+/api/profiles/{profile_id}/offer).
 _BASELINE = Path(__file__).with_name("app_routes.txt")
-_BASELINE_SIZE = 54
+_BASELINE_SIZE = 55
 
 
 def test_the_route_set_matches_the_committed_baseline(make_app, _base_env):

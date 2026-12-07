@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import asdict
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Literal
 
@@ -14,6 +15,7 @@ from grant_lab.auth.dependencies import get_current_user
 from grant_lab.db.models import (
     Profile,
     ProfileBootstrapJob,
+    ProfileHandoverOffer,
     ProfileKind,
     ProfileLevel,
     ProfileViewer,
@@ -57,6 +59,20 @@ class ProfileListItemOut(BaseModel):
             "The viewer may edit it: its owner or an admin, the same rule as GET /profiles/{id}."
         )
     )
+
+
+class ProfileOfferOut(BaseModel):
+    """What the sender (the owner, or an admin) sees of a handover offer: to
+    whom, when, and one of four words. Never WHY a recipient has not accepted:
+    a name clash is told only to the recipient (per-user keys spec, Part 3,
+    step 5). A Literal, so the generated TS type is the union."""
+
+    # So Withdraw can name the offer the card SHOWS. Without it, a stale tab
+    # took back whatever offer was open now (outside review 2026-12-07).
+    id: int
+    status: Literal["open", "accepted", "declined", "withdrawn"]
+    to_email: str
+    created_at: datetime
 
 
 class ProfilesListOut(BaseModel):
@@ -142,6 +158,9 @@ class ProfileDetailOut(BaseModel):
     bootstrap_status: str | None
     bootstrap_pubmed_status: str | None
     publications_fetched: int | None
+    # The newest handover offer, if the CURRENT owner sent it (see
+    # _latest_offer_for_owner). None for anyone who cannot edit the profile.
+    offer: ProfileOfferOut | None
 
 
 def _profile_for_edit(session, *, profile_id: int, user: User) -> Profile:
@@ -173,6 +192,8 @@ def _profile_for_edit(session, *, profile_id: int, user: User) -> Profile:
     #   PUT  /profiles/{id}/visibility  set_profile_visibility
     #   GET  /profiles/{id}/funders         list_profile_funders    <- READ
     #   PUT  /profiles/{id}/funders/{slug}  set_profile_funder
+    #   POST   /profiles/{id}/offer     offer_profile
+    #   DELETE /profiles/{id}/offer     withdraw_profile_offer
     #   PUT  /profiles/{id}/owner       transfer_profile_owner
     #   POST /boards                    boards.py::create_board
     #   (via boards.py::_board_for_edit) 10 board routes, of which
@@ -269,6 +290,36 @@ def _readable_ignoring_ownership(session, user: User, profile_id: int) -> bool:
     return viewer is not None
 
 
+def _latest_offer_for_owner(session, p: Profile) -> ProfileOfferOut | None:
+    """The newest handover offer on `p`, if its current owner sent it.
+
+    "Newest" is by id. An accepted offer moved ownership to its recipient, so
+    its sender is no longer the owner and it never shows here: the new owner
+    sees a clean card. A declined or withdrawn offer from the current owner
+    stays visible until they send the next one.
+    """
+    row = session.execute(
+        select(ProfileHandoverOffer, User.email)
+        .join(User, User.id == ProfileHandoverOffer.to_user_id)
+        .where(ProfileHandoverOffer.profile_id == p.id)
+        .order_by(ProfileHandoverOffer.id.desc())
+        .limit(1)
+    ).first()
+    if row is None:
+        return None
+    offer, to_email = row
+    if offer.from_user_id != p.created_by:
+        return None
+    return ProfileOfferOut.model_validate(
+        {
+            "id": offer.id,
+            "status": offer.status,
+            "to_email": to_email,
+            "created_at": offer.created_at,
+        }
+    )
+
+
 @router.get("/profiles", response_model=ProfilesListOut)
 def list_profiles(request: Request, user: User = Depends(get_current_user)):  # noqa: B008
     sf = request.app.state.session_factory
@@ -345,8 +396,14 @@ def get_profile(
                 "bootstrap_pubmed_status": None,
                 "publications_fetched": None,
             }
+        offer = _latest_offer_for_owner(session, p) if can_edit else None
     return ProfileDetailOut(
-        **core, **flat, can_edit=can_edit, outgoing_lost_read=outgoing_lost_read, **boot
+        **core,
+        **flat,
+        can_edit=can_edit,
+        outgoing_lost_read=outgoing_lost_read,
+        offer=offer,
+        **boot,
     )
 
 
@@ -1015,3 +1072,121 @@ def transfer_profile_owner(
         raise HTTPException(status_code=400, detail="could not transfer profile") from e
 
     return ProfileTransferOut(owner=owner_out, outgoing_lost_read=outgoing_lost_read)
+
+
+# --------------------------------------------------------------------------
+# Handing a profile over: an OFFER the recipient accepts (per-user keys spec,
+# Part 3; slice 3). The owner's two routes gate on _profile_for_edit. The
+# recipient's two routes are authorized by the open offer addressed to them.
+#
+# Lock order, everywhere: the PROFILE row first (FOR UPDATE), then the offer.
+# _profile_for_edit takes the profile lock for the owner's routes, and
+# _open_offer_for_recipient takes it for the recipient's, so an accept, a
+# withdraw and a decline on one profile run one at a time and cannot deadlock.
+# --------------------------------------------------------------------------
+
+
+class ProfileOfferIn(BaseModel):
+    email: str
+    keep_read_access: bool = False
+
+
+_OFFER_REFUSED = "could not offer profile"
+_OFFER_ALREADY_OPEN = "this profile already has an open offer"
+
+
+@router.post("/profiles/{profile_id}/offer", response_model=ProfileOfferOut)
+def offer_profile(
+    request: Request,
+    profile_id: int,
+    body: ProfileOfferIn,
+    user: User = Depends(get_current_user),  # noqa: B008
+):
+    """Offer this profile to another user. NOTHING about the profile changes:
+    the owner stays the owner, and keeps paying for its matching, until the
+    recipient accepts (spec Part 3, steps 1-2).
+
+    ONE generic 400 for an unknown, inactive or current-owner recipient, as the
+    one-step transfer this replaces had: this route is not a directory of who
+    has an account. No name check here. A name clash is the recipient's to
+    resolve when they accept, so the sender learns nothing about the
+    recipient's profiles (tests/test_api_profile_name_privacy.py, gate 11).
+    """
+    sf = request.app.state.session_factory
+    try:
+        with sf() as session:
+            p = _profile_for_edit(session, profile_id=profile_id, user=user)
+            email = (body.email or "").strip().lower()
+            target = session.scalar(select(User).where(User.email == email)) if email else None
+            if target is None or target.status != "active" or target.id == p.created_by:
+                raise HTTPException(status_code=400, detail=_OFFER_REFUSED)
+            already_open = session.scalar(
+                select(ProfileHandoverOffer.id).where(
+                    ProfileHandoverOffer.profile_id == p.id,
+                    ProfileHandoverOffer.status == "open",
+                )
+            )
+            if already_open is not None:
+                raise HTTPException(status_code=409, detail=_OFFER_ALREADY_OPEN)
+            offer = ProfileHandoverOffer(
+                profile_id=p.id,
+                from_user_id=p.created_by,
+                to_user_id=target.id,
+                offered_by_user_id=user.id,
+                keep_read_access=body.keep_read_access,
+            )
+            session.add(offer)
+            session.commit()
+            session.refresh(offer)
+            out = ProfileOfferOut.model_validate(
+                {
+                    "id": offer.id,
+                    "status": offer.status,
+                    "to_email": target.email,
+                    "created_at": offer.created_at,
+                }
+            )
+    except IntegrityError as e:
+        # The partial unique index: a second open offer that got past the check
+        # above. Unreachable while _profile_for_edit holds the row lock; kept so
+        # a later change to that lock fails as a 409, not a 500.
+        raise HTTPException(status_code=409, detail=_OFFER_ALREADY_OPEN) from e
+    return out
+
+
+@router.delete("/profiles/{profile_id}/offer", response_model=ProfileOfferOut)
+def withdraw_profile_offer(
+    request: Request,
+    profile_id: int,
+    offer_id: int,
+    user: User = Depends(get_current_user),  # noqa: B008
+):
+    """The owner (or an admin) takes back the offer the card shows.
+
+    `offer_id` (a query parameter) names THAT offer. Without it, a tab still
+    showing an offer withdrawn elsewhere took back whatever was open now,
+    which could be a newer offer to someone else (outside review 2026-12-07).
+    The offer is read after _profile_for_edit has locked the profile row, so
+    this cannot interleave with an accept. 404 for an id that is not an offer
+    on this profile; 409 for one that is no longer open. Nothing about the
+    profile changes."""
+    sf = request.app.state.session_factory
+    with sf() as session:
+        p = _profile_for_edit(session, profile_id=profile_id, user=user)
+        offer = session.get(ProfileHandoverOffer, offer_id)
+        if offer is None or offer.profile_id != p.id:
+            raise HTTPException(status_code=404, detail="offer not found")
+        if offer.status != "open":
+            raise HTTPException(status_code=409, detail="this offer is no longer open")
+        offer.status, offer.resolved_at = "withdrawn", datetime.now(UTC)
+        to_email = session.scalar(select(User.email).where(User.id == offer.to_user_id))
+        session.commit()
+        out = ProfileOfferOut.model_validate(
+            {
+                "id": offer.id,
+                "status": "withdrawn",
+                "to_email": to_email,
+                "created_at": offer.created_at,
+            }
+        )
+    return out
