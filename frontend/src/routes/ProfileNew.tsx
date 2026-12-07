@@ -1,4 +1,4 @@
-import { Anchor, Box, Button, Group, NativeSelect, Stack, Text, Textarea, TextInput, Title } from "@mantine/core";
+import { Anchor, Box, Button, Group, NativeSelect, Radio, Stack, Text, Textarea, TextInput, Title } from "@mantine/core";
 import { useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 
@@ -22,13 +22,19 @@ export function ProfileNew() {
   const [namesAffiliations, setNamesAffiliations] = useState("");
   const [pastedGrants, setPastedGrants] = useState("");
   const [struct, setStruct] = useState<StructuredValues>(EMPTY_STRUCT);
+  const [fill, setFill] = useState<"draft" | "by_hand">("draft");
   const setS = (k: keyof StructuredValues, v: string) => setStruct((p) => ({ ...p, [k]: v }));
 
   function submit(e: React.FormEvent) {
     e.preventDefault();
+    const byHand = fill === "by_hand";
     const body: ProfileCreateBody = {
-      name, kind, level: "", orcids, names_affiliations: namesAffiliations,
-      pasted_grants: pastedGrants, mission_text: missionText, fill: "draft", ...struct,
+      name, kind, level: "", fill,
+      // Only drafting reads these; the server refuses them on a by-hand create.
+      orcids: byHand ? "" : orcids,
+      names_affiliations: byHand ? "" : namesAffiliations,
+      pasted_grants: byHand ? "" : pastedGrants,
+      mission_text: missionText, ...struct,
     };
     create.mutate(body, { onSuccess: (out) => navigate(`/profiles/${out.id}/edit`) });
   }
@@ -55,7 +61,20 @@ export function ProfileNew() {
             value={kind}
             onChange={(e) => setKind(e.currentTarget.value)}
           />
+          <Radio.Group
+            label="How should the profile be filled in?"
+            value={fill}
+            onChange={(v) => setFill(v === "by_hand" ? "by_hand" : "draft")}
+          >
+            <Stack gap={4} mt={4}>
+              <Radio value="draft" label="Draft it for me from my publications and text" />
+              <Radio value="by_hand" label="I'll fill it in myself" />
+            </Stack>
+          </Radio.Group>
           <Textarea label="What do you research?" rows={4}
+                    description={fill === "by_hand"
+                      ? "This becomes the profile's description. You can edit it after."
+                      : "Used, with your publications, to draft the description."}
                     value={missionText} onChange={(e) => setMissionText(e.currentTarget.value)} />
           <Textarea label="Research areas" description="Optional keywords, one per line — e.g. digital pathology" rows={2} value={struct.areas} onChange={event => setS("areas", event.currentTarget.value)} />
           {/* The three facts that decide eligibility are asked up front; folded,
@@ -65,6 +84,7 @@ export function ProfileNew() {
           <ProfileOptions title="Additional preferences (optional)">
             <StructuredFields kind={kind} values={struct} onChange={setS} hideAreas part="rest" />
           </ProfileOptions>
+          {fill === "draft" && (
           <ProfileOptions title="Publications and previous grants">
           <Textarea label="Member ORCIDs" description="(one per line; for an individual, your own)" rows={2}
                     value={orcids} placeholder="0000-0001-2345-6789" onChange={(e) => setOrcids(e.currentTarget.value)} />
@@ -73,6 +93,7 @@ export function ProfileNew() {
           <Textarea label="Pasted past grants" description="(optional, titles + abstracts)" rows={4}
                     value={pastedGrants} onChange={(e) => setPastedGrants(e.currentTarget.value)} />
           </ProfileOptions>
+          )}
           <Group gap="sm" align="center">
             <Button type="submit" disabled={create.isPending}>Create profile</Button>
             {create.isError && (

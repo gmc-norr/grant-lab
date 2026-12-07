@@ -148,3 +148,31 @@ it("drops the warning as soon as a country is typed, before saving", async () =>
   fireEvent.change(screen.getByLabelText(/^country/i), { target: { value: "SE" } });
   await waitFor(() => expect(screen.queryByText(WARNING)).toBeNull());
 });
+
+it("renames: the name box is pre-filled, and its value is sent with the rest", async () => {
+  const put = vi.spyOn(clientMod.api, "PUT").mockResolvedValue({ data: { id: 5 }, error: undefined } as never);
+  renderEdit();
+  const name = await screen.findByLabelText(/profile name/i);
+  expect(name).toHaveValue("Lab");
+  fireEvent.change(name, { target: { value: "Lab (old)" } });
+  fireEvent.click(screen.getByRole("button", { name: /save preferences/i }));
+  await waitFor(() =>
+    expect(put).toHaveBeenCalledWith(
+      "/api/profiles/{profile_id}",
+      expect.objectContaining({ body: expect.objectContaining({ name: "Lab (old)" }) }),
+    ),
+  );
+});
+
+it("shows the server's own words when a rename clashes", async () => {
+  vi.spyOn(clientMod.api, "PUT").mockResolvedValue({
+    data: undefined,
+    error: { error: { code: "conflict", message: "profile name already exists" } },
+    response: { status: 409, ok: false },
+  } as never);
+  renderEdit();
+  fireEvent.change(await screen.findByLabelText(/profile name/i), { target: { value: "Taken" } });
+  fireEvent.click(screen.getByRole("button", { name: /save preferences/i }));
+  // Exact text: the old display showed ApiError.message, which is "conflict: profile name already exists".
+  expect(await screen.findByText("profile name already exists")).toBeInTheDocument();
+});

@@ -2,6 +2,7 @@ import { Anchor, Box, Button, Fieldset, Group, NativeSelect, Paper, Stack, Text,
 import { useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 
+import { apiErrorMessage } from "../api/client";
 import { useProfile, useUpdateProfile, type ProfileDetail, type ProfileUpdateBody } from "../api/profiles";
 import { EligibilityWarning } from "./EligibilityWarning";
 import { StructuredFields, type StructuredValues } from "./StructuredFields";
@@ -47,6 +48,7 @@ function EditForm({ p, pid }: { p: ProfileDetail; pid: number }) {
   const locked = drafting || !p.can_edit;
 
   const [description, setDescription] = useState(p.description);
+  const [name, setName] = useState(p.name);
   const [level, setLevel] = useState(p.level ?? "");
   const [budgetMin, setBudgetMin] = useState(p.budget_min?.toString() ?? "");
   const [budgetMax, setBudgetMax] = useState(p.budget_max?.toString() ?? "");
@@ -67,7 +69,7 @@ function EditForm({ p, pid }: { p: ProfileDetail; pid: number }) {
   function submit(e: React.FormEvent) {
     e.preventDefault();
     const body: ProfileUpdateBody = {
-      description, level, budget_min: budgetMin, budget_max: budgetMax, budget_currency: currency,
+      name, description, level, budget_min: budgetMin, budget_max: budgetMax, budget_currency: currency,
       trl_min: trlMin, trl_max: trlMax, must_include: mustInclude, hard_exclusions: hardExclusions, ...struct,
     };
     update.mutate(body, { onSuccess: () => navigate(`/profiles/${pid}`) });
@@ -121,6 +123,8 @@ function EditForm({ p, pid }: { p: ProfileDetail; pid: number }) {
       <form onSubmit={submit}>
         <Fieldset disabled={locked}>
           <Stack gap="sm">
+            <TextInput label="Profile name" maxLength={200} value={name}
+                       onChange={(e) => setName(e.currentTarget.value)} />
             <Textarea label="Description" rows={6}
                       value={description} onChange={(e) => setDescription(e.currentTarget.value)} />
             <Textarea label="Research areas" rows={3} value={struct.areas} onChange={event => setS("areas", event.currentTarget.value)} />
@@ -149,7 +153,7 @@ function EditForm({ p, pid }: { p: ProfileDetail; pid: number }) {
               <Anchor component={Link} to={`/profiles/${pid}`} size="sm">Cancel</Anchor>
               {update.isError && (
                 <Text role="alert" c="red" size="sm">
-                  {(update.error as Error | null)?.message ?? "Couldn't save."}
+                  {apiErrorMessage(update.error, "Couldn't save.")}
                 </Text>
               )}
             </Group>
