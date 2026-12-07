@@ -497,8 +497,12 @@ def create_profile(
     background: BackgroundTasks,
     user: User = Depends(get_current_user),  # noqa: B008
 ):
-    if len(body.name) > 200:
-        raise HTTPException(status_code=400, detail="name too long (max 200 chars)")
+    # Trimmed and bounded exactly as a rename is (update_profile), so "Lab "
+    # and "Lab" cannot both exist and the Edit page's always-sent name never
+    # turns a plain save into a rename.
+    name = body.name.strip()
+    if not 1 <= len(name) <= 200:
+        raise HTTPException(status_code=400, detail="name must be 1 to 200 characters")
     if len(body.pasted_grants) > 100_000:
         raise HTTPException(status_code=413, detail="pasted grants too large (max 100 KB)")
     if len(body.mission_text) > 10_240:
@@ -525,7 +529,7 @@ def create_profile(
     with sf() as session:
         existing = session.execute(
             select(Profile.id).where(
-                Profile.name == body.name,
+                Profile.name == name,
                 Profile.is_active.is_(True),
                 # Scoped to the caller, matching uq_profiles_active_owner_name.
                 # The pre-check and the index must agree: a mismatch is how
@@ -538,7 +542,7 @@ def create_profile(
             raise HTTPException(status_code=409, detail="profile name already exists")
     members = parse_members_strict(body.orcids, body.names_affiliations)
     seed_payload = {
-        "name": body.name,
+        "name": name,
         "kind": kind,
         "level": level_val,
         "members": [
@@ -553,7 +557,7 @@ def create_profile(
                 profile = create_profile_by_hand(
                     session=session,
                     owner_id=user.id,
-                    name=body.name,
+                    name=name,
                     kind=kind,
                     level=level_val,
                     structured={**user_structured},
@@ -563,7 +567,7 @@ def create_profile(
                 profile = create_profile_with_bootstrap(
                     session=session,
                     owner_id=user.id,
-                    name=body.name,
+                    name=name,
                     kind=kind,
                     level=level_val,
                     structured={**user_structured},

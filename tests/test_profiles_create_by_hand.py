@@ -170,3 +170,41 @@ def test_by_hand_queues_matching_only_when_there_is_a_description(
     assert [(c["profile_id"], c["refresh_embedding"]) for c in backfills] == [
         (full.json()["id"], True)
     ]
+
+
+# Create trims the name the same way rename (PUT /api/profiles/{id}) does, so
+# "Lab " and "Lab" cannot both exist and a blank name cannot be stored. The
+# Edit page always sends the name; untrimmed stored names made an ordinary save
+# rename or clash (final review of slice 3, ESCALATE E1).
+
+
+@pytest.mark.parametrize("fill", ["by_hand", "draft"])
+def test_create_trims_the_name(pg_session_factory, client_for, backfills, fill):
+    sf = pg_session_factory
+    uid = _user(sf, f"trim-{fill}@umu.se")
+    r = client_for(uid).post("/api/profiles", json={"name": "  Lab  ", "fill": fill})
+    assert r.status_code == 200, r.text
+    with sf() as s:
+        assert s.get(Profile, r.json()["id"]).name == "Lab"
+
+
+@pytest.mark.parametrize("name", ["", "   ", "x" * 201])
+def test_create_refuses_a_blank_or_too_long_name(pg_session_factory, client_for, backfills, name):
+    sf = pg_session_factory
+    uid = _user(sf, "blank@umu.se")
+    r = client_for(uid).post("/api/profiles", json={"name": name, "fill": "by_hand"})
+    assert r.status_code == 400, r.text
+    assert r.json()["error"]["message"] == "name must be 1 to 200 characters"
+    with sf() as s:
+        assert s.scalar(select(func.count()).select_from(Profile)) == 0
+
+
+def test_a_name_with_edge_spaces_clashes_with_its_trimmed_twin(
+    pg_session_factory, client_for, backfills
+):
+    sf = pg_session_factory
+    client = client_for(_user(sf, "twin@umu.se"))
+    assert client.post("/api/profiles", json={"name": "Lab", "fill": "by_hand"}).status_code == 200
+    r = client.post("/api/profiles", json={"name": " Lab ", "fill": "by_hand"})
+    assert r.status_code == 409, r.text
+    assert r.json()["error"]["message"] == "profile name already exists"
