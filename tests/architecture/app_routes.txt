@@ -40,12 +40,13 @@
 /api/me/password
 /api/me/settings
 /api/me/subscriptions
+/api/profile-offers/{offer_id}/accept
+/api/profile-offers/{offer_id}/decline
 /api/profiles
 /api/profiles/{profile_id}
 /api/profiles/{profile_id}/funders
 /api/profiles/{profile_id}/funders/{slug}
 /api/profiles/{profile_id}/offer
-/api/profiles/{profile_id}/owner
 /api/profiles/{profile_id}/viewers
 /api/profiles/{profile_id}/visibility
 /api/public/boards/{slug}

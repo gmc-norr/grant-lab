@@ -145,11 +145,6 @@ DELEGATION_PINS: dict[str, str] = {
     # test_unsave_after_the_profile_is_deactivated_still_removes_the_row.
     "web/api/calls.py::save_call": "_readable_active_profile_or_404",
     "web/api/calls.py::get_decision_counts": "_readable_active_profile_or_404",
-    # Task 3: transfer moves ProfileViewer rows (delete + maybe create), which
-    # is why it is exempt from the negative half below rather than pinned on
-    # the predicate -- but it must still gate on _profile_for_edit, the same
-    # shape as the other four sharing operations above.
-    "web/api/profiles.py::transfer_profile_owner": "_profile_for_edit",
     # Handover as offer-and-accept (per-user keys slice 3, 2026-12-07). The
     # owner's two routes gate on _profile_for_edit like the other sharing
     # operations. The recipient's accept route is NOT pinned here: its caller
@@ -190,7 +185,6 @@ EXPECTED_DELEGATION_PINS = frozenset(
         "web/api/calls.py::hide_call",
         "web/api/calls.py::save_call",
         "web/api/calls.py::get_decision_counts",
-        "web/api/profiles.py::transfer_profile_owner",
         "web/api/profiles.py::offer_profile",
         "web/api/profiles.py::withdraw_profile_offer",
     }
@@ -224,9 +218,9 @@ EXEMPT_PROFILE_FUNCTIONS: dict[str, str] = {
         "reads ONE viewer row to answer a hypothetical, after can_read_profile has "
         "already answered the org/admin arms; decides nothing about the live request"
     ),
-    "transfer_profile_owner": (
-        "moves ownership and the viewer rows that follow it; gates on "
-        "_profile_for_edit and asks can_read_profile for the read consequence"
+    "accept_profile_offer": (
+        "moves ownership and the viewer rows that follow it; authorized by the open "
+        "offer addressed to the caller, and asks can_read_profile for the read consequence"
     ),
 }
 EXEMPT_FUNCTION_MODULE = "web/api/profiles.py"
@@ -646,25 +640,28 @@ def test_pin_set_has_not_shrunk() -> None:
     the final whole-branch review a twelfth (`create_workspace_api`, PD-9). A
     tuple that can quietly lose an entry is the same failure in reverse.
 
-    THE COUNTS ARE 12 PREDICATE PINS AND 9 DELEGATION PINS (create_workspace_api
-    left with the workspace, 2026-11-03). The 13 + 9 they replace were MEASURED on
-    2026-09-05 after Plan C Task 3 (profile ownership transfer) landed. The
-    thirteenth predicate pin is `web/api/calls.py::_readable_active_profile_or_404`
-    (the decision write rule) and the sixth delegation pin is `hide_call`
-    delegating to it; the seventh and eighth are `save_call` and
-    `get_decision_counts`, the other two decision surfaces that resolve a
-    caller-supplied profile_id. The ninth is `transfer_profile_owner`,
-    delegating to `_profile_for_edit` like the other four sharing operations --
-    it is a DELEGATION pin, not a predicate pin, because it moves
-    ProfileViewer rows and so is exempt from the negative half rather than
-    pinned on the predicate. The predicate count did NOT move for any of the
-    last three -- they delegate to an already-pinned helper, which is the
-    shape DELEGATION_PINS exists for. Before the `call_decisions` commit the
-    real sets held 12 and 5 -- while this docstring still said "11 and 1",
-    which it had said since the twelfth pin (`create_workspace_api`, PD-9)
-    landed on 2026-09-04. A count in prose rots; that is why the assertions
-    below are on the SETS and on the length, and why this paragraph is the
-    only place a number is written. A task that legitimately adds or removes
+    THE COUNTS ARE 12 PREDICATE PINS AND 12 DELEGATION PINS, counted in this
+    file on 2026-12-07 (create_workspace_api left with the workspace,
+    2026-11-03). The thirteenth predicate pin of the 2026-09-05 measurement was
+    `web/api/calls.py::_readable_active_profile_or_404` (the decision write
+    rule); it is still pinned. The delegation set now holds `set_default`; the
+    four viewer and visibility operations (`list_profile_viewers`,
+    `replace_profile_viewers`, `add_profile_viewer`, `set_profile_visibility`);
+    the two funder routes (`list_profile_funders`, `set_profile_funder`); the
+    three decision routes (`hide_call`, `save_call`, `get_decision_counts`,
+    delegating to `_readable_active_profile_or_404`); and the two offer routes
+    (`offer_profile`, `withdraw_profile_offer`), which replaced
+    `transfer_profile_owner` on 2026-12-07. `accept_profile_offer` is exempt
+    from the negative half (it moves ProfileViewer rows), NOT pinned: its
+    caller may not be able to read the profile yet, so its authority is the
+    open offer addressed to them. The predicate count did NOT move for any
+    delegation pin -- they delegate to an already-pinned helper, which is the
+    shape DELEGATION_PINS exists for. This prose has lagged the sets before:
+    it said "11 and 1" from 2026-09-04 until the `call_decisions` commit, when
+    the real sets held 12 and 5; and it said 9 delegation pins while slice 2's
+    two funder routes made the real set 11. A count in prose rots; that is why
+    the assertions below are on the SETS and on the length, and why this
+    paragraph is the only place a number is written. A task that legitimately adds or removes
     a surface changes both literal sets in the same diff, where a reviewer
     sees it.
     """

@@ -75,8 +75,23 @@ class ProfileOfferOut(BaseModel):
     created_at: datetime
 
 
+class IncomingOfferOut(BaseModel):
+    """An open handover offer addressed to the caller, for their Profiles page.
+
+    The recipient usually cannot READ the profile yet (it is private until they
+    accept). Its name and who sent it are the point of the offer, and are all
+    this shows."""
+
+    id: int
+    profile_id: int
+    profile_name: str
+    from_name: str
+    created_at: datetime
+
+
 class ProfilesListOut(BaseModel):
     profiles: list[ProfileListItemOut]
+    incoming_offers: list[IncomingOfferOut]
 
 
 def _flatten_structured(p: Profile) -> dict:
@@ -145,7 +160,7 @@ class ProfileDetailOut(BaseModel):
     # Whether TRANSFERRING this profile away from its current owner would cost
     # them their own read access, per transfer_read_effect (Task 1). D17: the
     # transfer UI must be able to say this BEFORE the act, so it lives here,
-    # not only on the PUT /owner response. False for every reader who is not
+    # not only on the accept response. False for every reader who is not
     # the owner -- transfer_read_effect returns False in that case, since the
     # transfer takes nothing from someone who is not being transferred FROM.
     outgoing_lost_read: bool
@@ -178,10 +193,14 @@ def _profile_for_edit(session, *, profile_id: int, user: User) -> Profile:
     # owner A, both pass the authorization check below, and the second then
     # computes its effects for an owner that no longer holds the profile.
     #
-    # The lock lives here rather than in the transfer handler on purpose:
-    # locking one caller would leave the other six racing it. The cost is that
-    # NINE call sites inherit it, reaching EIGHTEEN routes -- and SIX of those
-    # are reads, which now take an exclusive row lock they do not need:
+    # The lock lives here rather than in any one handler on purpose: locking
+    # one caller would leave the others racing it. (The recipient's accept and
+    # decline do not come through here; _open_offer_for_recipient takes the
+    # same row lock for them.) The cost is that TEN call sites inherit it,
+    # reaching TWENTY routes -- and SEVEN of those are reads, which now take an
+    # exclusive row lock they do not need (counted 2026-12-07; a count in a
+    # comment rots, so recount with `grep -n "_profile_for_edit(session"` and
+    # `grep -n "_board_for_edit(" web/api/boards.py` before trusting it):
     #
     # Named, not numbered: line citations here were invalidated twice by other
     # commits on this same branch. A name survives an edit above it.
@@ -194,11 +213,10 @@ def _profile_for_edit(session, *, profile_id: int, user: User) -> Profile:
     #   PUT  /profiles/{id}/funders/{slug}  set_profile_funder
     #   POST   /profiles/{id}/offer     offer_profile
     #   DELETE /profiles/{id}/offer     withdraw_profile_offer
-    #   PUT  /profiles/{id}/owner       transfer_profile_owner
     #   POST /boards                    boards.py::create_board
-    #   (via boards.py::_board_for_edit) 10 board routes, of which
-    #        GET /boards/{id}, GET .../queue, GET .../items and
-    #        GET .../auto-preview are READS
+    #   (via boards.py::_board_for_edit) 11 board routes, of which
+    #        GET /boards/{id}, GET .../preview, GET .../queue,
+    #        GET .../items and GET .../auto-preview are READS
     #
     # That is deliberate, not an oversight: a board's edit permission IS its
     # profile's edit permission, so the read paths share the gate and cannot
@@ -218,7 +236,7 @@ def _profile_for_edit(session, *, profile_id: int, user: User) -> Profile:
     # by tests/architecture/test_profile_access_single_source.py -- and since
     # 2026-10-31 takes the same FOR UPDATE itself (beta review F6: an edit used
     # to commit after a transfer had removed its author's access). Pinned by
-    # test_an_edit_in_flight_holds_the_row_so_a_transfer_waits_for_it.
+    # test_an_edit_in_flight_holds_the_row_so_an_accept_waits_for_it.
     #
     # If profile-scoped read latency ever matters, the fix is a separate
     # lock-free read gate, not removing this.
@@ -348,7 +366,27 @@ def list_profiles(request: Request, user: User = Depends(get_current_user)):  # 
             )
             for p in rows
         ]
-    return ProfilesListOut(profiles=out)
+        incoming = [
+            IncomingOfferOut(
+                id=offer.id,
+                profile_id=offer.profile_id,
+                profile_name=profile_name,
+                from_name=from_name or from_email,
+                created_at=offer.created_at,
+            )
+            for offer, profile_name, from_name, from_email in session.execute(
+                select(ProfileHandoverOffer, Profile.name, User.name, User.email)
+                .join(Profile, Profile.id == ProfileHandoverOffer.profile_id)
+                .join(User, User.id == ProfileHandoverOffer.from_user_id)
+                .where(
+                    ProfileHandoverOffer.to_user_id == user.id,
+                    ProfileHandoverOffer.status == "open",
+                    Profile.is_active.is_(True),
+                )
+                .order_by(ProfileHandoverOffer.id)
+            ).all()
+        ]
+    return ProfilesListOut(profiles=out, incoming_offers=incoming)
 
 
 @router.get("/profiles/{profile_id}", response_model=ProfileDetailOut)
@@ -559,7 +597,7 @@ def update_profile(
     embed_text_changed = False
     with sf() as session:
         # FOR UPDATE, for the reason _profile_for_edit gives: authorize and write
-        # under the same row lock a transfer takes, so the two commit in one
+        # under the same row lock an accept takes, so the two commit in one
         # order. An unlocked read let an edit authorized as owner commit AFTER a
         # transfer had removed that owner's access (beta review 2026-10-31 F6).
         # Held to the commit below; the embedding/backfill runs after it.
@@ -908,172 +946,6 @@ def set_profile_funder(
     return FundersOut(funders=[FunderOut(**asdict(r)) for r in rows])
 
 
-class ProfileTransferIn(BaseModel):
-    email: str
-    keep_read_access: bool = False
-
-
-class ProfileTransferOut(BaseModel):
-    """`outgoing_lost_read` here is the REALIZED outcome of this transfer,
-    computed after any `keep_read_access` row already exists -- unlike the
-    same-named field on `GET /api/profiles/{id}` (`ProfileDetailOut`), which is
-    the HYPOTHETICAL "would leaving cost the owner read" computed BEFORE the
-    act, so a transfer with `keep_read_access=True` can return `False` here for
-    a profile where the pre-transfer `GET` returned `True`.
-    """
-
-    owner: ProfileViewerOut
-    outgoing_lost_read: bool
-
-
-@router.put("/profiles/{profile_id}/owner", response_model=ProfileTransferOut)
-def transfer_profile_owner(
-    request: Request,
-    profile_id: int,
-    body: ProfileTransferIn,
-    user: User = Depends(get_current_user),  # noqa: B008
-):
-    """Move a profile to another user. Owner-or-admin, via `_profile_for_edit`'s
-    own check; `update_profile` inlines the same ladder rather than calling it.
-
-    The admin arm is not a convenience: the case that motivated this is an owner
-    who can no longer log in, so only an admin can act.
-
-    Ownership is load-bearing in SEVEN places -- `readable_profile_ids`'s owner
-    arm (web/profile_access.py), `_profile_for_edit`, `get_profile`,
-    `update_profile`, `replace_profile_viewers`, `add_profile_viewer`, and
-    `get_call_detail`'s profile resolution (web/api/calls.py) -- which is why
-    this is one transaction and not four endpoints. Cited by name: the numeric
-    version of this list was already approximate at the base commit (one entry
-    pointed at a decorator, another at a parameter) and this branch shifted
-    every one of them.
-
-    Recipient eligibility is `status == 'active'` and nothing narrower: an
-    unshared private profile has no viewer rows at all, so a
-    viewers-only rule would make transfer impossible for exactly the case it
-    exists for. The refusal is ONE generic 400 for unknown, inactive and
-    ineligible alike -- mirroring add_profile_viewer's own generic-400 rationale
-    (:667-669), not replace_profile_viewers' silent-drop shape (:600-601), so
-    this is not a directory of who has an account.
-    """
-    sf = request.app.state.session_factory
-    # The converter wraps the WHOLE `with` block, not just session.commit(),
-    # and it stays INSIDE this function on purpose.
-    #
-    # Why a converter at all: migration 0076 put `created_by` INTO the
-    # active-name unique key, so step 2's ownership change can now breach a
-    # constraint it never could before -- the recipient may already own an
-    # active profile with this name. Unhandled, the request 500s, and
-    # 500-vs-200 is the private-profile-name oracle 0076 closed at creation,
-    # re-served through this endpoint: POST a guessed name, PUT it at the
-    # victim, read the status. The failing case rolls back, so the probe is
-    # free and repeatable. The refusal is therefore the SAME generic 400 an
-    # unknown, inactive or ineligible recipient gets -- a distinct message
-    # would assert the oracle back into existence.
-    #
-    # BLUNTED, NOT CLOSED, and the difference matters. 400-vs-200 is still an
-    # observable: create a profile named X, PUT it at the victim, and the status
-    # tells you whether the victim owns an active profile named X. What this
-    # removes is that the probe used to be FREE and REPEATABLE -- the 500 rolled
-    # back, so it cost nothing. Now each probe costs the attacker the profile it
-    # transferred away on a miss. The residual is inherent to putting created_by
-    # in the unique key: any refusal at all is observable. The only true close is
-    # to not refuse -- e.g. disambiguate the name on transfer -- which is a
-    # product decision, not a bug fix.
-    # tests/test_api_profile_name_privacy.py's gate 11 pins it.
-    #
-    # Why the whole block and not session.commit(): the breach surfaces at the
-    # next AUTOFLUSH -- the subscription and viewer lookups below -- several
-    # statements before any commit. Measured: `IntegrityError ... raised as a
-    # result of Query-invoked autoflush ... UPDATE profiles SET created_by=`.
-    # A try/except around commit() alone does NOT catch it.
-    #
-    # Why not extracted into a helper: tests/architecture/
-    # test_profile_access_single_source.py pins THIS function by name as a
-    # surface that must call the read predicate, and exempts it by name from
-    # the ProfileViewer ban. Moving the body to a helper reddens both halves --
-    # measured, 2 failed. The gate is right; the extraction was wrong.
-    try:
-        with sf() as session:
-            p = _profile_for_edit(session, profile_id=profile_id, user=user)
-            email = (body.email or "").strip().lower()
-            target = session.scalar(select(User).where(User.email == email)) if email else None
-            if target is None or target.status != "active":
-                raise HTTPException(status_code=400, detail="could not transfer profile")
-
-            # Never None: Profile.created_by is nullable=False with
-            # ondelete="RESTRICT" (db/models/profiles.py:108-110, set at table
-            # creation in migration 0003, never retrofitted onto existing rows),
-            # so a referenced user row cannot be deleted out from under it.
-            outgoing = session.get(User, p.created_by)
-
-            # 1. D10's stale-row hazard: the incoming owner may already hold a
-            # legitimate viewer row (add_profile_viewer only refuses one for
-            # whoever is owner AT THAT MOMENT). Delete it so the ProfileViewer
-            # invariant "the owner never has a row" (db/models/profiles.py:156-157)
-            # stays true after the transfer.
-            session.execute(
-                delete(ProfileViewer).where(
-                    ProfileViewer.profile_id == p.id,
-                    ProfileViewer.user_id == target.id,
-                )
-            )
-
-            # 2. Move ownership.
-            p.created_by = target.id
-
-            # 3. Give the new owner a subscription, mirroring
-            # profiles/create.py:79 -- otherwise D9 notifies nobody. NEVER touch
-            # the outgoing owner's row: digest/assemble.py:86-88 is explicit that
-            # deleting it destroys their digest_enabled preference beyond a
-            # re-share's ability to restore it, and assemble.py:97 already filters
-            # the digest through readable_profile_ids, so their section simply
-            # stops appearing.
-            already_subscribed = session.scalar(
-                select(Subscription.user_id).where(
-                    Subscription.user_id == target.id,
-                    Subscription.profile_id == p.id,
-                )
-            )
-            if already_subscribed is None:
-                session.add(Subscription(user_id=target.id, profile_id=p.id, digest_enabled=True))
-
-            # 4. Open-6: keep the outgoing owner's read access if asked. Computed
-            # AFTER step 2, so can_read_profile below asks the REAL post-transfer
-            # predicate rather than a hypothetical. Guarded on outgoing.id !=
-            # target.id: a self-transfer (recipient email == the current owner's
-            # own address) would otherwise add a ProfileViewer row for someone who
-            # is STILL the owner after step 2, breaking the invariant this whole
-            # step exists to restore in step 1.
-            if body.keep_read_access and outgoing.id != target.id:
-                already_viewer = session.scalar(
-                    select(ProfileViewer.user_id).where(
-                        ProfileViewer.profile_id == p.id,
-                        ProfileViewer.user_id == outgoing.id,
-                    )
-                )
-                # Unlike the three `outgoing is not None` guards this function
-                # dropped, this one STAYS: the owner-never-has-a-row invariant is
-                # docstring-only (db/models/profiles.py:156-157), enforced by the
-                # three writers agreeing and not by the database, so a row here is
-                # unreachable-by-agreement rather than unreachable-by-constraint.
-                if already_viewer is None:
-                    session.add(ProfileViewer(profile_id=p.id, user_id=outgoing.id))
-
-            # Open-7: a default_profile_id the outgoing owner can no longer read
-            # must not keep pointing the dashboard at a profile they cannot open.
-            outgoing_lost_read = not can_read_profile(session, outgoing, p.id)
-            if outgoing_lost_read and outgoing.default_profile_id == p.id:
-                outgoing.default_profile_id = None
-
-            session.commit()
-            owner_out = ProfileViewerOut(user_id=target.id, name=target.name, email=target.email)
-    except IntegrityError as e:
-        raise HTTPException(status_code=400, detail="could not transfer profile") from e
-
-    return ProfileTransferOut(owner=owner_out, outgoing_lost_read=outgoing_lost_read)
-
-
 # --------------------------------------------------------------------------
 # Handing a profile over: an OFFER the recipient accepts (per-user keys spec,
 # Part 3; slice 3). The owner's two routes gate on _profile_for_edit. The
@@ -1107,10 +979,10 @@ def offer_profile(
     recipient accepts (spec Part 3, steps 1-2).
 
     ONE generic 400 for an unknown, inactive or current-owner recipient, as the
-    one-step transfer this replaces had: this route is not a directory of who
-    has an account. No name check here. A name clash is the recipient's to
-    resolve when they accept, so the sender learns nothing about the
-    recipient's profiles (tests/test_api_profile_name_privacy.py, gate 11).
+    one-step transfer it replaced (PUT /owner, removed 2026-12-07) had: this
+    route is not a directory of who has an account. No name check here. A
+    name clash is the recipient's to resolve when they accept, so the sender
+    learns nothing about the recipient's profiles (tests/test_api_profile_name_privacy.py, gate 11).
     """
     sf = request.app.state.session_factory
     try:
@@ -1190,3 +1062,173 @@ def withdraw_profile_offer(
             }
         )
     return out
+
+
+class OfferAcceptOut(BaseModel):
+    """`outgoing_lost_read` is the REALIZED outcome for the previous owner,
+    computed after any keep-read-access row is written -- unlike the
+    same-named field on `GET /api/profiles/{id}`, which is the hypothetical
+    asked BEFORE the act (D17)."""
+
+    profile_id: int
+    owner: ProfileViewerOut
+    outgoing_lost_read: bool
+
+
+class OfferDeclineOut(BaseModel):
+    id: int
+    status: Literal["declined"]
+
+
+_NAME_CLASH = "You already own a profile with this name. Rename yours, then accept."
+
+
+def _open_offer_for_recipient(
+    session, *, offer_id: int, user: User
+) -> tuple[Profile, ProfileHandoverOffer]:
+    """The open offer `user` may answer, with its PROFILE row locked.
+
+    404 for an offer that does not exist or is not addressed to `user`: one
+    answer for both, so offer ids are not an oracle. 409 for an offer that is
+    no longer open, or whose profile was deleted.
+
+    The first read only finds the profile id. Then the profile row is locked
+    (the same lock _profile_for_edit takes, so an accept and a withdraw run one
+    at a time), and only THEN is the offer read again for its status, with
+    populate_existing: the first read put the row in this session's identity
+    map, and without populate_existing the second read hands back the stale
+    object and misses a withdraw that committed while this request waited.
+    """
+    first = session.get(ProfileHandoverOffer, offer_id)
+    if first is None or first.to_user_id != user.id:
+        raise HTTPException(status_code=404, detail="offer not found")
+    p = session.execute(
+        select(Profile).where(Profile.id == first.profile_id).with_for_update()
+    ).scalar_one()
+    offer = session.execute(
+        select(ProfileHandoverOffer)
+        .where(ProfileHandoverOffer.id == offer_id)
+        .execution_options(populate_existing=True)
+    ).scalar_one()
+    if offer.status != "open" or p.is_active is False:
+        raise HTTPException(status_code=409, detail="this offer is no longer open")
+    return p, offer
+
+
+@router.post("/profile-offers/{offer_id}/accept", response_model=OfferAcceptOut)
+def accept_profile_offer(
+    request: Request,
+    offer_id: int,
+    user: User = Depends(get_current_user),  # noqa: B008
+):
+    """The recipient accepts: ownership moves, in ONE transaction.
+
+    Ownership is load-bearing in SEVEN places -- `readable_profile_ids`'s owner
+    arm (web/profile_access.py), `_profile_for_edit`, `get_profile`,
+    `update_profile`, `replace_profile_viewers`, `add_profile_viewer`, and
+    `get_call_detail`'s profile resolution (web/api/calls.py) -- which is why
+    this is one transaction and not four endpoints.
+
+    A name clash (the recipient already owns an active profile with this name,
+    which uq_profiles_active_owner_name forbids) is told to the RECIPIENT, who
+    knows their own profile names, and the offer stays open. The pre-check
+    gives the message; the IntegrityError converter catches the race where the
+    recipient creates a same-named profile meanwhile. It wraps the whole
+    `with` block, not session.commit(): the breach surfaces at the next
+    AUTOFLUSH, several statements before any commit.
+
+    Not extracted into a helper: tests/architecture/
+    test_profile_access_single_source.py exempts THIS function by name from the
+    ProfileViewer ban, because it moves viewer rows.
+    """
+    sf = request.app.state.session_factory
+    try:
+        with sf() as session:
+            p, offer = _open_offer_for_recipient(session, offer_id=offer_id, user=user)
+            clash = session.scalar(
+                select(Profile.id).where(
+                    Profile.created_by == user.id,
+                    Profile.name == p.name,
+                    Profile.is_active.is_(True),
+                )
+            )
+            if clash is not None:
+                raise HTTPException(status_code=409, detail=_NAME_CLASH)
+
+            target = session.get(User, user.id)
+            # Never None: Profile.created_by is nullable=False with
+            # ondelete="RESTRICT", so a referenced user row cannot be deleted.
+            outgoing = session.get(User, p.created_by)
+
+            # 1. The new owner may already hold a viewer row. Delete it so the
+            # ProfileViewer invariant "the owner never has a row"
+            # (db/models/profiles.py) stays true.
+            session.execute(
+                delete(ProfileViewer).where(
+                    ProfileViewer.profile_id == p.id,
+                    ProfileViewer.user_id == target.id,
+                )
+            )
+
+            # 2. Move ownership.
+            p.created_by = target.id
+
+            # 3. Give the new owner a subscription, mirroring profiles/create.py.
+            # NEVER touch the old owner's row: deleting it destroys their
+            # digest_enabled choice beyond a re-share's ability to restore it,
+            # and digest/assemble.py already filters the digest through
+            # readable_profile_ids.
+            already_subscribed = session.scalar(
+                select(Subscription.user_id).where(
+                    Subscription.user_id == target.id,
+                    Subscription.profile_id == p.id,
+                )
+            )
+            if already_subscribed is None:
+                session.add(Subscription(user_id=target.id, profile_id=p.id, digest_enabled=True))
+
+            # 4. Keep the old owner's read access if the offer asked for it.
+            # Computed AFTER step 2. outgoing.id != target.id always holds:
+            # ck_profile_handover_offers_not_to_self.
+            if offer.keep_read_access:
+                already_viewer = session.scalar(
+                    select(ProfileViewer.user_id).where(
+                        ProfileViewer.profile_id == p.id,
+                        ProfileViewer.user_id == outgoing.id,
+                    )
+                )
+                if already_viewer is None:
+                    session.add(ProfileViewer(profile_id=p.id, user_id=outgoing.id))
+
+            # A default_profile_id the old owner can no longer read must not
+            # keep pointing their dashboard at a profile they cannot open.
+            outgoing_lost_read = not can_read_profile(session, outgoing, p.id)
+            if outgoing_lost_read and outgoing.default_profile_id == p.id:
+                outgoing.default_profile_id = None
+
+            offer.status, offer.resolved_at = "accepted", datetime.now(UTC)
+            session.commit()
+            owner_out = ProfileViewerOut(user_id=target.id, name=target.name, email=target.email)
+            accepted_id = p.id
+    except IntegrityError as e:
+        raise HTTPException(status_code=409, detail=_NAME_CLASH) from e
+
+    return OfferAcceptOut(
+        profile_id=accepted_id, owner=owner_out, outgoing_lost_read=outgoing_lost_read
+    )
+
+
+@router.post("/profile-offers/{offer_id}/decline", response_model=OfferDeclineOut)
+def decline_profile_offer(
+    request: Request,
+    offer_id: int,
+    user: User = Depends(get_current_user),  # noqa: B008
+):
+    """The recipient says no. Nothing about the profile changes; the sender
+    sees "declined" and nothing more."""
+    sf = request.app.state.session_factory
+    with sf() as session:
+        _p, offer = _open_offer_for_recipient(session, offer_id=offer_id, user=user)
+        offer.status, offer.resolved_at = "declined", datetime.now(UTC)
+        session.commit()
+    return OfferDeclineOut(id=offer_id, status="declined")

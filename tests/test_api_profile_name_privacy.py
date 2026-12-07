@@ -2,12 +2,13 @@
 
 FIXTURES: no `client`, `session`, `make_user`, `make_profile` or
 `auth_headers_for` exist. Auth is a signed session COOKIE. Module-local
-helpers, in the idiom of tests/test_api_profile_transfer.py and
+helpers, in the idiom of tests/test_api_profile_handover.py and
 tests/test_api_profiles_create.py.
 """
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
 from grant_lab.auth.session_cookie import SessionSigner
@@ -118,42 +119,67 @@ def test_two_owners_may_both_hold_the_same_active_name(pg_session_factory):
             pytest.fail(f"the global index is still in force: {str(e)[:200]}")
 
 
-def test_a_transfer_into_a_name_collision_does_not_500(
-    monkeypatch, pg_url, pg_session_factory
+def test_an_offer_into_a_name_collision_tells_the_sender_nothing(
+    monkeypatch, pg_url, pg_session_factory, make_app, test_client_factory
 ):
-    """GATE 11 -- the oracle this change nearly relocated instead of closing.
+    """GATE 11, closed rather than blunted (per-user keys slice 3, 2026-12-07).
 
-    Migration 0076 put `created_by` INTO the active-name unique key, so a
-    transfer can now breach it: the recipient may already own an active profile
-    with this name. Before the converter, `session.commit()` raised
-    UniqueViolation, main.py's catch-all returned 500, and any authenticated
-    user could create a profile named X, PUT it at victim@umu.se, and read
-    500-vs-200 to learn whether the victim owns an active profile named X. The
-    failing case rolls back, so the probe was free and repeatable -- the exact
-    fact gate 8 exists to stop confirming, served through a different door.
+    Migration 0076 put `created_by` INTO the active-name unique key, so moving
+    a profile to someone can breach it: the recipient may already own an active
+    profile with this name. The one-step transfer first returned 500 for that
+    (a free, repeatable oracle on the victim's profile names), then a generic
+    400, which still answered "does the victim own a profile named X?" at the
+    price of the probe profile. Its own comment called that BLUNTED, NOT
+    CLOSED: "the only true close is to not refuse".
 
-    Measured before the fix: `status=500 body={"error":{"code":"internal_error"
-    ,"message":"internal server error"}}`.
-
-    The 400 must be the SAME generic refusal an unknown or inactive recipient
-    gets (profiles.py's "could not transfer profile"). Asserting a distinct
-    message here would be asserting the oracle back into existence."""
-    app = _setup(monkeypatch, pg_url)
+    An offer does not refuse. The sender gets the same 200 whether or not the
+    recipient owns an active profile with this name. The clash is told only to
+    the recipient, at Accept, who already knows their own profile names; the
+    offer stays open and the sender still sees "open".
+    """
+    for k, v in {
+        "DATABASE_URL": pg_url,
+        "SESSION_SECRET": "test-secret-at-least-16-chars",
+        "ALLOWED_EMAIL_DOMAINS": "umu.se",
+        "APP_BASE_URL": "http://testserver",
+    }.items():
+        monkeypatch.setenv(k, v)
+    app = make_app()
     with pg_session_factory() as s:
         a = _user(s, "ta@umu.se")
         b = _user(s, "tb@umu.se")
+        c = _user(s, "tc@umu.se")
         mine = _profile(s, a, name="Shared name")
         _profile(s, b, name="Shared name")  # b ALREADY owns this active name
         s.commit()
-        pid, a_id, b_email = mine.id, a.id, b.email
+        pid, a_id, b_id = mine.id, a.id, b.id
 
-    client = _client_for(app, a_id)
-    with client:
-        r = client.put(f"/api/profiles/{pid}/owner", json={"email": b_email})
-    assert r.status_code == 400, r.text
-    assert r.json()["error"]["message"] == "could not transfer profile"
+    def client(uid):
+        cl = test_client_factory(app)
+        cl.cookies.set("session", app.state.session_signer.make(user_id=uid))
+        return cl
 
-    # And the transfer did NOT happen.
+    sender = client(a_id)
+    to_c = sender.post(f"/api/profiles/{pid}/offer", json={"email": c.email})
+    sender.delete(f"/api/profiles/{pid}/offer", params={"offer_id": to_c.json()["id"]})
+    to_b = sender.post(f"/api/profiles/{pid}/offer", json={"email": b.email})
+    assert (to_c.status_code, to_b.status_code) == (200, 200), (to_c.text, to_b.text)
+    assert to_c.json().keys() == to_b.json().keys()
+    assert to_b.json()["status"] == "open"
+
+    from grant_lab.db.models import ProfileHandoverOffer
+
     with pg_session_factory() as s:
-        from grant_lab.db.models import Profile as _P
-        assert s.get(_P, pid).created_by == a_id
+        offer_id = s.execute(
+            select(ProfileHandoverOffer.id).where(ProfileHandoverOffer.status == "open")
+        ).scalar_one()
+    r = client(b_id).post(f"/api/profile-offers/{offer_id}/accept")
+    assert r.status_code == 409, r.text
+    assert r.json()["error"]["message"] == (
+        "You already own a profile with this name. Rename yours, then accept."
+    )
+
+    # Nothing moved, the offer is still open, and the sender still sees "open".
+    with pg_session_factory() as s:
+        assert s.get(Profile, pid).created_by == a_id
+    assert sender.get(f"/api/profiles/{pid}").json()["offer"]["status"] == "open"

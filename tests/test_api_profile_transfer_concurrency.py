@@ -1,8 +1,9 @@
-"""Two concurrent sharing mutations on one profile row.
+"""Two concurrent mutations on one profile row, now that a
+handover is an offer the recipient accepts.
 
 FIXTURES: this repo has no `client`, `session_factory`, `owner_profile`,
 `auth_headers` or `make_user`. Auth is a signed session COOKIE, not a header.
-Module-local helpers, in the idiom of tests/test_api_profile_transfer.py:32-66.
+Module-local helpers, in the idiom of tests/test_api_profile_handover.py.
 """
 
 import threading
@@ -10,7 +11,7 @@ import threading
 from fastapi.testclient import TestClient
 
 from grant_lab.auth.session_cookie import SessionSigner
-from grant_lab.db.models import Profile, ProfileKind, User
+from grant_lab.db.models import Profile, ProfileHandoverOffer, ProfileKind, User
 
 # Hard bound on every join AND on the barrier. pyproject.toml's 120s
 # pytest-timeout uses method=signal, which interrupts only the MAIN thread --
@@ -43,11 +44,30 @@ def _user(session, email):
 
 
 def _profile(session, owner):
-    p = Profile(name="P", kind=ProfileKind.ORGANIZATIONAL_UNIT, level="group",
-                description="", structured={}, created_by=owner.id, visibility="private")
+    p = Profile(
+        name="P",
+        kind=ProfileKind.ORGANIZATIONAL_UNIT,
+        level="group",
+        description="",
+        structured={},
+        created_by=owner.id,
+        visibility="private",
+    )
     session.add(p)
     session.flush()
     return p
+
+
+def _open_offer(session, profile, sender, recipient) -> ProfileHandoverOffer:
+    o = ProfileHandoverOffer(
+        profile_id=profile.id,
+        from_user_id=sender.id,
+        to_user_id=recipient.id,
+        offered_by_user_id=sender.id,
+    )
+    session.add(o)
+    session.flush()
+    return o
 
 
 def _run_two(fns):
@@ -70,6 +90,7 @@ def _run_two(fns):
                 fn()
             except Exception as e:  # noqa: BLE001
                 errors.append(repr(e))
+
         return go
 
     # daemon=True is load-bearing, not hygiene. The joins below are bounded and
@@ -86,73 +107,65 @@ def _run_two(fns):
     return [t.is_alive() for t in ts], errors
 
 
-def test_two_concurrent_transfers_do_not_both_authorize_against_the_old_owner(
+def test_an_accept_and_a_withdraw_do_not_both_succeed(
     make_app, monkeypatch, pg_url, pg_session_factory
 ):
-    """Exactly ONE transfer may succeed. Without FOR UPDATE both readers load
-    owner A, both pass the authorization check, and both commit -- the profile
-    silently moves twice and each response reports outgoing_lost_read for an
-    owner that no longer holds it.
+    """Exactly ONE wins, and the offer row agrees with the owner column.
 
-    COUNT the successes. Do NOT assert that some 200 response named the final
-    owner: the last thread to commit writes its own target and returns that
-    same value in its own body, so such a winner exists BY CONSTRUCTION whether
-    or not the lock is there. That assertion is a tautology about
-    last-writer-wins, and it passed the unfixed tree.
+    Both routes take the PROFILE row lock first (_profile_for_edit for the
+    withdraw, _open_offer_for_recipient for the accept) and read the offer's
+    status only after it. Without that, both read 'open', both commit, and the
+    profile moves to the recipient while its offer says 'withdrawn'.
 
-    The loser's status is 404, not 403, and that is correct: under READ
-    COMMITTED the blocked SELECT ... FOR UPDATE re-reads the newly committed
-    row, so the loser sees a private profile it no longer owns, and
-    `_profile_for_edit` checks can_read_profile BEFORE ownership
-    (profiles.py:193-197). "Reading stays WIDER than editing"
-    (profiles.py:144-145). Do not "correct" this to 403.
+    The loser's status depends on who won: an accept after a withdraw gets 409
+    ("no longer open"); a withdraw after an accept gets 404, because the old
+    owner of a private profile can no longer read it. Count the 200s only.
     """
     app = _setup(make_app, monkeypatch, pg_url)
     with pg_session_factory() as s:
         owner = _user(s, "owner@umu.se")
         b = _user(s, "b@umu.se")
-        c = _user(s, "c@umu.se")
         p = _profile(s, owner)
+        o = _open_offer(s, p, owner, b)
         s.commit()
-        pid, oid, b_email, c_email = p.id, owner.id, b.email, c.email
+        pid, oid, bid, offer_id = p.id, owner.id, b.id, o.id
 
-    results = []
-    client = _client_for(app, oid)
-
-    def transfer(email):
-        r = client.put(f"/api/profiles/{pid}/owner", json={"email": email})
-        results.append((email, r.status_code, r.json() if r.status_code == 200 else None))
-
-    alive, errors = _run_two([lambda: transfer(b_email), lambda: transfer(c_email)])
+    codes: dict[str, int] = {}
+    owner_client, b_client = _client_for(app, oid), _client_for(app, bid)
+    alive, errors = _run_two(
+        [
+            lambda: codes.__setitem__(
+                "withdraw",
+                owner_client.delete(
+                    f"/api/profiles/{pid}/offer", params={"offer_id": offer_id}
+                ).status_code,
+            ),
+            lambda: codes.__setitem__(
+                "accept", b_client.post(f"/api/profile-offers/{offer_id}/accept").status_code
+            ),
+        ]
+    )
     assert not any(alive), f"HUNG: threads still alive after {JOIN_TIMEOUT}s"
     assert not errors, errors
 
     with pg_session_factory() as s:
-        final = s.get(Profile, pid).created_by
+        status = s.get(ProfileHandoverOffer, offer_id).status
+        owner_now = s.get(Profile, pid).created_by
+    assert list(codes.values()).count(200) == 1, codes
+    if codes["accept"] == 200:
+        assert (status, owner_now) == ("accepted", bid)
+    else:
+        assert (status, owner_now) == ("withdrawn", oid)
 
-    ok = [r for r in results if r[1] == 200]
-    assert len(ok) == 1, (
-        f"both transfers authorized against owner {oid}: "
-        f"statuses={[r[1] for r in results]}, final={final}"
-    )
 
+def test_an_accept_and_a_viewer_add_do_not_error(make_app, monkeypatch, pg_url, pg_session_factory):
+    """A no-500, no-hang smoke check across two DIFFERENT endpoints that lock
+    the same profile row: the owner adds a viewer while the recipient accepts.
 
-def test_a_transfer_and_a_viewer_add_do_not_error(
-    make_app, monkeypatch, pg_url, pg_session_factory
-):
-    """A no-500, no-hang smoke check across two DIFFERENT endpoints that share
-    _profile_for_edit.
-
-    It is NOT the control proving the lock lives in the helper. Its only
-    observable is a raised exception, and a 403 or 404 is a RESPONSE, not an
-    exception -- so it stays green under an implementation that locked only the
-    transfer handler, which is exactly the mutant such a control would exist to
-    catch. Measured identical in both states: codes=[('viewer', 200),
-    ('transfer', 200)]. Step 5's grep is the real structural control.
-
-    Do NOT "strengthen" this to `len(ok) == 1`: the winner is genuinely
-    order-nondeterministic between two different endpoints, so that assertion
-    would be flaky.
+    It is NOT the control proving the lock: its only observable is a raised
+    exception, and a 403 or 404 is a response, not an exception. The control is
+    test_an_edit_in_flight_holds_the_row_so_an_accept_waits_for_it. Do NOT
+    "strengthen" this to a fixed winner: the order is nondeterministic.
     """
     app = _setup(make_app, monkeypatch, pg_url)
     with pg_session_factory() as s:
@@ -160,25 +173,36 @@ def test_a_transfer_and_a_viewer_add_do_not_error(
         b = _user(s, "b2@umu.se")
         v = _user(s, "v2@umu.se")
         p = _profile(s, owner)
+        o = _open_offer(s, p, owner, b)
         s.commit()
-        pid, oid, b_email, v_email = p.id, owner.id, b.email, v.email
+        pid, oid, bid, v_email, offer_id = p.id, owner.id, b.id, v.email, o.id
 
-    client = _client_for(app, oid)
+    owner_client, b_client = _client_for(app, oid), _client_for(app, bid)
     codes = []
-    alive, errors = _run_two([
-        lambda: codes.append(("transfer", client.put(
-            f"/api/profiles/{pid}/owner", json={"email": b_email}).status_code)),
-        lambda: codes.append(("viewer", client.post(
-            f"/api/profiles/{pid}/viewers", json={"email": v_email}).status_code)),
-    ])
+    alive, errors = _run_two(
+        [
+            lambda: codes.append(
+                ("accept", b_client.post(f"/api/profile-offers/{offer_id}/accept").status_code)
+            ),
+            lambda: codes.append(
+                (
+                    "viewer",
+                    owner_client.post(
+                        f"/api/profiles/{pid}/viewers", json={"email": v_email}
+                    ).status_code,
+                )
+            ),
+        ]
+    )
     assert not any(alive), f"HUNG: threads still alive after {JOIN_TIMEOUT}s"
-    assert not errors, f"a concurrent sharing mutation raised: {errors}"
+    assert not errors, f"a concurrent mutation raised: {errors}"
+    assert all(code < 500 for _, code in codes), codes
 
 
-def test_an_edit_in_flight_holds_the_row_so_a_transfer_waits_for_it(
+def test_an_edit_in_flight_holds_the_row_so_an_accept_waits_for_it(
     make_app, monkeypatch, pg_url, pg_session_factory
 ):
-    """An ordinary edit and a transfer must commit in ONE order.
+    """An ordinary edit and an accept must commit in ONE order.
 
     update_profile used to authorize against an unlocked `session.get`. The
     beta review (2026-10-31, F6) paused an edit just after that check,
@@ -187,9 +211,9 @@ def test_an_edit_in_flight_holds_the_row_so_a_transfer_waits_for_it(
     made after they had lost access.
 
     Pause the edit after authorization (its first build_profile_text call),
-    then start the transfer. With the row lock the transfer must WAIT -- seen
+    then start the accept. With the row lock the accept must WAIT -- seen
     as a backend waiting on a Lock in pg_stat_activity. Without it the
-    transfer simply finishes while the edit is still paused. Both outcomes are
+    accept simply finishes while the edit is still paused. Both outcomes are
     observed, not timed: the loop ends on whichever happens first.
     """
     import time
@@ -205,8 +229,9 @@ def test_an_edit_in_flight_holds_the_row_so_a_transfer_waits_for_it(
         owner = _user(s, "owner3@umu.se")
         b = _user(s, "b3@umu.se")
         p = _profile(s, owner)
+        o = _open_offer(s, p, owner, b)
         s.commit()
-        pid, oid, b_email = p.id, owner.id, b.email
+        pid, oid, bid, offer_id = p.id, owner.id, b.id, o.id
 
     paused, release = threading.Event(), threading.Event()
     real_build = profiles_api.build_profile_text
@@ -222,7 +247,7 @@ def test_an_edit_in_flight_holds_the_row_so_a_transfer_waits_for_it(
     monkeypatch.setattr(profiles_api, "build_profile_text", pausing_build)
 
     results = {}
-    transfer_done = threading.Event()
+    accept_done = threading.Event()
 
     def edit():
         c = _client_for(app, oid)
@@ -230,35 +255,33 @@ def test_an_edit_in_flight_holds_the_row_so_a_transfer_waits_for_it(
             f"/api/profiles/{pid}", json={"description": "written while owner", "level": "group"}
         ).status_code
 
-    def transfer():
-        c = _client_for(app, oid)
-        results["transfer"] = c.put(
-            f"/api/profiles/{pid}/owner", json={"email": b_email}
-        ).status_code
-        transfer_done.set()
+    def accept():
+        c = _client_for(app, bid)
+        results["accept"] = c.post(f"/api/profile-offers/{offer_id}/accept").status_code
+        accept_done.set()
 
     te = threading.Thread(target=edit, daemon=True)
     te.start()
     assert paused.wait(timeout=JOIN_TIMEOUT), "the edit never reached its authorization pause"
-    tt = threading.Thread(target=transfer, daemon=True)
+    tt = threading.Thread(target=accept, daemon=True)
     tt.start()
 
-    transfer_waited_on_lock = False
+    waiting_query = None
     deadline = time.monotonic() + JOIN_TIMEOUT
     try:
-        while time.monotonic() < deadline and not transfer_done.is_set():
+        while time.monotonic() < deadline and not accept_done.is_set():
             with pg_session_factory() as s:
-                waiting = s.execute(
+                waiting_query = s.execute(
                     text(
-                        "SELECT count(*) FROM pg_stat_activity "
-                        "WHERE datname = current_database() AND wait_event_type = 'Lock'"
+                        "SELECT query FROM pg_stat_activity "
+                        "WHERE datname = current_database() AND wait_event_type = 'Lock' "
+                        "LIMIT 1"
                     )
-                ).scalar_one()
-            if waiting:
-                transfer_waited_on_lock = True
+                ).scalar_one_or_none()
+            if waiting_query is not None:
                 break
             time.sleep(0.05)
-        finished_while_edit_paused = transfer_done.is_set()
+        finished_while_edit_paused = accept_done.is_set()
     finally:
         release.set()
         te.join(timeout=JOIN_TIMEOUT)
@@ -266,12 +289,19 @@ def test_an_edit_in_flight_holds_the_row_so_a_transfer_waits_for_it(
 
     assert not te.is_alive() and not tt.is_alive(), f"HUNG after {JOIN_TIMEOUT}s"
     assert not finished_while_edit_paused, (
-        "the transfer committed while an authorized edit was still in flight; "
+        "the accept committed while an authorized edit was still in flight; "
         f"the edit then wrote after its author lost access: {results}"
     )
-    assert transfer_waited_on_lock
-    # The edit ran as owner and committed first; then the transfer went through.
-    assert results == {"edit": 200, "transfer": 200}
+    assert waiting_query is not None, "the accept never waited on a lock"
+    # The wait must be on the accept's locking READ of the profile row.
+    # Without FOR UPDATE the accept still waits, but on its UPDATE of
+    # created_by, after it has already authorized against an unlocked read.
+    q = " ".join(waiting_query.split()).upper()
+    assert q.startswith("SELECT") and "FOR UPDATE" in q, (
+        f"the accept waited on its write, not on the locking read: {waiting_query!r}"
+    )
+    # The edit ran as owner and committed first; then the accept went through.
+    assert results == {"edit": 200, "accept": 200}
     with pg_session_factory() as s:
         row = s.get(Profile, pid)
-        assert (row.created_by, row.description) == (b.id, "written while owner")
+        assert (row.created_by, row.description) == (bid, "written while owner")

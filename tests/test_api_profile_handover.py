@@ -307,3 +307,242 @@ def test_only_someone_who_can_edit_sees_the_offer(pg_session_factory, client_for
     client_for(owner).delete(OFFER.format(pid), params={"offer_id": mine["id"]})
     after = client_for(owner).get(f"/api/profiles/{pid}").json()["offer"]
     assert (after["status"], after["to_email"]) == ("withdrawn", "bob@umu.se")
+
+
+# --------------------------------------------------------------------------
+# The recipient's side.
+# --------------------------------------------------------------------------
+
+
+def test_the_recipient_sees_the_offer_on_their_profiles_list(pg_session_factory, client_for):
+    sf = pg_session_factory
+    owner = _user(sf, "ana@umu.se", name="Ana")
+    bob = _user(sf, "bob@umu.se")
+    cat = _user(sf, "cat@umu.se")
+    pid = _profile(sf, owner, name="Pathology AI")
+    offer_id = _offer(sf, client_for, owner, pid, "bob@umu.se")
+
+    listed = client_for(bob).get("/api/profiles").json()
+    assert listed["profiles"] == []  # still not readable: nothing moved
+    [incoming] = listed["incoming_offers"]
+    assert (incoming["id"], incoming["profile_id"], incoming["profile_name"]) == (
+        offer_id,
+        pid,
+        "Pathology AI",
+    )
+    assert incoming["from_name"] == "Ana"
+    assert client_for(cat).get("/api/profiles").json()["incoming_offers"] == []
+    assert client_for(owner).get("/api/profiles").json()["incoming_offers"] == []
+
+    client_for(owner).delete(OFFER.format(pid), params={"offer_id": offer_id})
+    assert client_for(bob).get("/api/profiles").json()["incoming_offers"] == []
+
+
+def test_accept_moves_ownership_and_closes_the_offer(pg_session_factory, client_for):
+    sf = pg_session_factory
+    owner = _user(sf, "owner@umu.se")
+    bob = _user(sf, "bob@umu.se", name="Bob")
+    pid = _profile(sf, owner)
+    offer_id = _offer(sf, client_for, owner, pid, "bob@umu.se")
+
+    r = client_for(bob).post(ACCEPT.format(offer_id))
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["profile_id"] == pid
+    assert body["owner"] == {"user_id": bob, "name": "Bob", "email": "bob@umu.se"}
+    assert body["outgoing_lost_read"] is True
+    with sf() as s:
+        assert s.get(Profile, pid).created_by == bob
+        offer = s.get(ProfileHandoverOffer, offer_id)
+        assert offer.status == "accepted"
+        assert offer.resolved_at is not None
+    # The new owner sees a clean Ownership card.
+    assert client_for(bob).get(f"/api/profiles/{pid}").json()["offer"] is None
+
+
+def test_accept_deletes_the_new_owners_viewer_row(pg_session_factory, client_for):
+    """The owner never also holds a viewer row (db/models/profiles.py)."""
+    sf = pg_session_factory
+    owner = _user(sf, "owner@umu.se")
+    bob = _user(sf, "bob@umu.se")
+    pid = _profile(sf, owner)
+    with sf() as s:
+        s.add(ProfileViewer(profile_id=pid, user_id=bob))
+        s.commit()
+    offer_id = _offer(sf, client_for, owner, pid, "bob@umu.se")
+
+    assert client_for(bob).post(ACCEPT.format(offer_id)).status_code == 200
+    with sf() as s:
+        assert s.get(ProfileViewer, (pid, bob)) is None
+
+
+def test_accept_subscribes_the_new_owner_and_keeps_the_old_owners_row(
+    pg_session_factory, client_for
+):
+    """Deleting the old owner's row would destroy their digest_enabled choice
+    beyond a re-share's ability to restore it (digest/assemble.py)."""
+    sf = pg_session_factory
+    owner = _user(sf, "owner@umu.se")
+    bob = _user(sf, "bob@umu.se")
+    pid = _profile(sf, owner)
+    with sf() as s:
+        s.add(Subscription(user_id=owner, profile_id=pid, digest_enabled=False))
+        s.commit()
+    offer_id = _offer(sf, client_for, owner, pid, "bob@umu.se")
+
+    assert client_for(bob).post(ACCEPT.format(offer_id)).status_code == 200
+    with sf() as s:
+        new_row = s.get(Subscription, (bob, pid))
+        old_row = s.get(Subscription, (owner, pid))
+        assert new_row is not None and new_row.digest_enabled is True
+        assert old_row is not None and old_row.digest_enabled is False
+
+
+def test_accept_when_the_recipient_is_already_subscribed_keeps_one_row(
+    pg_session_factory, client_for
+):
+    sf = pg_session_factory
+    owner = _user(sf, "owner@umu.se")
+    bob = _user(sf, "bob@umu.se")
+    pid = _profile(sf, owner, visibility="org")
+    with sf() as s:
+        s.add(Subscription(user_id=bob, profile_id=pid, digest_enabled=False))
+        s.commit()
+    offer_id = _offer(sf, client_for, owner, pid, "bob@umu.se")
+
+    assert client_for(bob).post(ACCEPT.format(offer_id)).status_code == 200
+    with sf() as s:
+        rows = list(
+            s.scalars(
+                select(Subscription).where(
+                    Subscription.user_id == bob, Subscription.profile_id == pid
+                )
+            )
+        )
+        assert len(rows) == 1
+        assert rows[0].digest_enabled is False
+
+
+def test_keep_read_access_is_applied_when_the_offer_is_accepted(pg_session_factory, client_for):
+    sf = pg_session_factory
+    owner = _user(sf, "owner@umu.se")
+    bob = _user(sf, "bob@umu.se")
+    pid = _profile(sf, owner)
+    with sf() as s:
+        s.get(User, owner).default_profile_id = pid
+        s.commit()
+    offer_id = _offer(sf, client_for, owner, pid, "bob@umu.se", keep=True)
+    with sf() as s:
+        assert s.get(ProfileViewer, (pid, owner)) is None  # not before Accept
+
+    r = client_for(bob).post(ACCEPT.format(offer_id))
+    assert r.status_code == 200, r.text
+    assert r.json()["outgoing_lost_read"] is False
+    with sf() as s:
+        assert s.get(ProfileViewer, (pid, owner)) is not None
+        # Still readable, so the old owner's default is LEFT.
+        assert s.get(User, owner).default_profile_id == pid
+
+
+def test_a_now_unreadable_default_profile_id_is_cleared(pg_session_factory, client_for):
+    sf = pg_session_factory
+    owner = _user(sf, "owner@umu.se")
+    bob = _user(sf, "bob@umu.se")
+    pid = _profile(sf, owner)
+    with sf() as s:
+        s.get(User, owner).default_profile_id = pid
+        s.commit()
+    offer_id = _offer(sf, client_for, owner, pid, "bob@umu.se")
+
+    assert client_for(bob).post(ACCEPT.format(offer_id)).json()["outgoing_lost_read"] is True
+    with sf() as s:
+        assert s.get(User, owner).default_profile_id is None
+
+
+def test_a_default_pointing_at_a_different_profile_survives(pg_session_factory, client_for):
+    sf = pg_session_factory
+    owner = _user(sf, "owner@umu.se")
+    bob = _user(sf, "bob@umu.se")
+    pid = _profile(sf, owner, name="Given away")
+    kept = _profile(sf, owner, name="Kept")
+    with sf() as s:
+        s.get(User, owner).default_profile_id = kept
+        s.commit()
+    offer_id = _offer(sf, client_for, owner, pid, "bob@umu.se")
+
+    assert client_for(bob).post(ACCEPT.format(offer_id)).json()["outgoing_lost_read"] is True
+    with sf() as s:
+        assert s.get(User, owner).default_profile_id == kept
+
+
+def test_only_the_recipient_can_answer_an_offer(pg_session_factory, client_for):
+    """One 404 for 'no such offer' and 'not yours', so offer ids are not an oracle."""
+    sf = pg_session_factory
+    owner = _user(sf, "owner@umu.se")
+    _user(sf, "bob@umu.se")
+    stranger = _user(sf, "stranger@umu.se")
+    admin = _user(sf, "admin@umu.se", admin=True)
+    pid = _profile(sf, owner)
+    offer_id = _offer(sf, client_for, owner, pid, "bob@umu.se")
+    before = _state(sf, pid)
+
+    answers = [
+        client_for(actor).post(path.format(oid))
+        for actor in (owner, stranger, admin)
+        for path in (ACCEPT, DECLINE)
+        for oid in (offer_id, offer_id + 1000)
+    ]
+    assert {r.status_code for r in answers} == {404}
+    assert {r.json()["error"]["message"] for r in answers} == {"offer not found"}
+    assert _state(sf, pid) == before
+    assert _open_offer_id(sf, pid) == offer_id
+
+
+def test_decline_moves_nothing_and_the_sender_sees_declined(pg_session_factory, client_for):
+    sf = pg_session_factory
+    owner = _user(sf, "owner@umu.se")
+    bob = _user(sf, "bob@umu.se")
+    pid = _profile(sf, owner)
+    offer_id = _offer(sf, client_for, owner, pid, "bob@umu.se")
+    before = _state(sf, pid)
+
+    r = client_for(bob).post(DECLINE.format(offer_id))
+    assert r.status_code == 200, r.text
+    assert r.json() == {"id": offer_id, "status": "declined"}
+    assert _state(sf, pid) == before
+    seen = client_for(owner).get(f"/api/profiles/{pid}").json()["offer"]
+    assert (seen["status"], seen["to_email"]) == ("declined", "bob@umu.se")
+    assert client_for(bob).get("/api/profiles").json()["incoming_offers"] == []
+
+
+def test_a_closed_offer_cannot_be_answered(pg_session_factory, client_for):
+    sf = pg_session_factory
+    owner = _user(sf, "owner@umu.se")
+    bob = _user(sf, "bob@umu.se")
+    pid = _profile(sf, owner)
+
+    withdrawn = _offer(sf, client_for, owner, pid, "bob@umu.se")
+    client_for(owner).delete(OFFER.format(pid), params={"offer_id": withdrawn})
+    declined = _offer(sf, client_for, owner, pid, "bob@umu.se")
+    client_for(bob).post(DECLINE.format(declined))
+    accepted = _offer(sf, client_for, owner, pid, "bob@umu.se")
+    assert client_for(bob).post(ACCEPT.format(accepted)).status_code == 200
+
+    for offer_id in (withdrawn, declined, accepted):
+        for path in (ACCEPT, DECLINE):
+            r = client_for(bob).post(path.format(offer_id))
+            assert r.status_code == 409, (path, r.text)
+            assert r.json()["error"]["message"] == "this offer is no longer open"
+
+
+def test_the_detail_payload_says_whether_the_owner_would_lose_read(pg_session_factory, client_for):
+    """Said BEFORE the act (D17), so the card can warn: true for a non-admin
+    owner of a private, unshared profile; false for an admin owner."""
+    sf = pg_session_factory
+    owner = _user(sf, "owner@umu.se")
+    admin = _user(sf, "admin@umu.se", admin=True)
+    pid_owner = _profile(sf, owner, name="A")
+    pid_admin = _profile(sf, admin, name="B")
+
+    assert client_for(owner).get(f"/api/profiles/{pid_owner}").json()["outgoing_lost_read"] is True
+    assert client_for(admin).get(f"/api/profiles/{pid_admin}").json()["outgoing_lost_read"] is False
