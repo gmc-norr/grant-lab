@@ -305,3 +305,107 @@ def test_an_edit_in_flight_holds_the_row_so_an_accept_waits_for_it(
     with pg_session_factory() as s:
         row = s.get(Profile, pid)
         assert (row.created_by, row.description) == (bid, "written while owner")
+
+
+def test_an_accept_that_waited_on_the_profile_lock_sees_the_offer_withdrawn_meanwhile(
+    make_app, monkeypatch, pg_url, pg_session_factory
+):
+    """The accept's status check must read the offer AFTER the profile lock.
+
+    _open_offer_for_recipient reads the offer once to find its profile, locks
+    the profile row, then reads the offer again for its status. That first
+    read puts the row in the session's identity map, so the second read needs
+    populate_existing: without it SQLAlchemy hands back the object it already
+    holds, still 'open', and an accept that waited out a withdraw moves the
+    profile while the owner was told "withdrawn".
+
+    test_an_accept_and_a_withdraw_do_not_both_succeed catches that only when
+    the thread timing happens to put the accept's first read before the
+    withdraw (the review measured red in 7 of 10 runs). This test fixes the
+    order instead: it holds the profile row lock itself, waits until the
+    accept is SEEN blocked on that lock in pg_stat_activity (so its first read
+    is done and saw 'open'), withdraws the offer in the same transaction, and
+    commits to let the accept through.
+    """
+    import time
+    from datetime import UTC, datetime
+
+    from sqlalchemy import select, text
+
+    app = _setup(make_app, monkeypatch, pg_url)
+    with pg_session_factory() as s:
+        owner = _user(s, "owner4@umu.se")
+        b = _user(s, "b4@umu.se")
+        p = _profile(s, owner)
+        o = _open_offer(s, p, owner, b)
+        s.commit()
+        pid, oid, bid, offer_id = p.id, owner.id, b.id, o.id
+
+    result: dict[str, object] = {}
+    accept_done = threading.Event()
+
+    def accept():
+        try:
+            r = _client_for(app, bid).post(f"/api/profile-offers/{offer_id}/accept")
+            result["status"], result["body"] = r.status_code, r.json()
+        except Exception as e:  # noqa: BLE001
+            result["error"] = repr(e)
+        finally:
+            accept_done.set()
+
+    holder = pg_session_factory()
+    t = None
+    waiting_query = None
+    try:
+        holder.execute(select(Profile).where(Profile.id == pid).with_for_update()).scalar_one()
+        holder_pid = holder.execute(text("SELECT pg_backend_pid()")).scalar_one()
+
+        t = threading.Thread(target=accept, daemon=True)
+        t.start()
+
+        # Wait for a backend blocked BY THE HOLDER, not just any Lock wait.
+        deadline = time.monotonic() + JOIN_TIMEOUT
+        while time.monotonic() < deadline and not accept_done.is_set():
+            with pg_session_factory() as probe:
+                waiting_query = probe.execute(
+                    text(
+                        "SELECT query FROM pg_stat_activity "
+                        "WHERE wait_event_type = 'Lock' "
+                        "AND :holder = ANY(pg_blocking_pids(pid)) "
+                        "LIMIT 1"
+                    ),
+                    {"holder": holder_pid},
+                ).scalar_one_or_none()
+            if waiting_query is not None:
+                break
+            time.sleep(0.05)
+        finished_before_withdraw = accept_done.is_set()
+
+        # Withdraw while the accept waits, then commit: that releases the lock.
+        offer = holder.get(ProfileHandoverOffer, offer_id)
+        offer.status, offer.resolved_at = "withdrawn", datetime.now(UTC)
+        holder.commit()
+    finally:
+        holder.close()
+        if t is not None:
+            t.join(timeout=JOIN_TIMEOUT)
+
+    assert t is not None and not t.is_alive(), f"HUNG after {JOIN_TIMEOUT}s"
+    assert not finished_before_withdraw, (
+        f"the accept finished while the profile row was locked: {result}"
+    )
+    assert waiting_query is not None, "the accept never waited on the profile lock"
+    # The wait must be on the accept's locking READ of the profile row, not on
+    # a later write (which is where it waits if the FOR UPDATE is dropped).
+    q = " ".join(waiting_query.split()).upper()
+    assert q.startswith("SELECT") and "FOR UPDATE" in q, (
+        f"the accept waited on a write, not on the locking read: {waiting_query!r}"
+    )
+    assert "error" not in result, result["error"]
+    assert (result["status"], result["body"]) == (
+        409,
+        {"error": {"code": "conflict", "message": "this offer is no longer open"}},
+    ), result
+    with pg_session_factory() as s:
+        assert s.get(Profile, pid).created_by == oid
+        assert s.get(ProfileHandoverOffer, offer_id).status == "withdrawn"
