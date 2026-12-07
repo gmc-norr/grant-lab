@@ -4,7 +4,7 @@ import { Link, useParams } from "react-router-dom";
 import type { ProfileDetail as Detail } from "../api/profiles";
 import { useProfile } from "../api/profiles";
 import { EligibilityWarning } from "./EligibilityWarning";
-import { ProfileTransferCard } from "./ProfileTransferCard";
+import { ProfileHandoverCard } from "./ProfileHandoverCard";
 import { ProfileVisibilityCard } from "./ProfileVisibilityCard";
 import { ProfileFundersCard } from "./ProfileFundersCard";
 
@@ -149,7 +149,7 @@ function DetailView({ p }: { p: Detail }) {
       {p.can_edit && <>
         <ProfileVisibilityCard profileId={p.id} visibility={p.visibility} />
         <ProfileFundersCard profileId={p.id} />
-        <details className="match-options"><summary>Ownership</summary><ProfileTransferCard profileId={p.id} outgoingLostRead={p.outgoing_lost_read} /></details>
+        <details className="match-options"><summary>Ownership</summary><ProfileHandoverCard profileId={p.id} outgoingLostRead={p.outgoing_lost_read} offer={p.offer ?? null} /></details>
       </>}
     </Box>
   );

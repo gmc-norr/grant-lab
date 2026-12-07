@@ -5,14 +5,15 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { queryWrapper as wrapper } from "../test-utils";
 import * as clientMod from "./client";
 import {
+  useAcceptProfileOffer,
   useAddProfileViewer,
   useCreateProfile,
+  useOfferProfile,
   useProfile,
   useProfilesList,
   useProfileViewers,
   useReplaceProfileViewers,
   useSetProfileVisibility,
-  useTransferProfileOwner,
   useUpdateProfile,
 } from "./profiles";
 
@@ -129,34 +130,34 @@ describe("a profile write marks every cache the next screen reads stale", () => 
   // shape useDashboard uses, not a bare prefix.
   const CALLS_KEY = ["calls", { view: "inbox", profile: 3 }];
 
-  it("a transfer that loses read leaves the profiles LIST stale", async () => {
-    // ProfileTransferCard navigates to /profiles straight after this, and with
-    // `keep_read_access: false` the outgoing owner can no longer read the
-    // profile. The pre-transfer list still named it, so clicking the entry said
-    // "This profile isn't shared with you, or it doesn't exist."
-    vi.spyOn(clientMod.api, "PUT").mockResolvedValue({
-      data: { outgoing_lost_read: true, owner: { user_id: 8, name: "G", email: "g@umu.se" } },
+  it("accepting an offer leaves the profiles list and the dashboard facet stale", async () => {
+    // The accepted profile joins the caller's list and the rail's profile
+    // picker, and the offer leaves `incoming_offers`.
+    vi.spyOn(clientMod.api, "POST").mockResolvedValue({
+      data: { profile_id: 3, outgoing_lost_read: false, owner: { user_id: 8, name: "G", email: "g@umu.se" } },
       error: undefined,
     } as never);
     const qc = new QueryClient();
-    qc.setQueryData(["profiles"], { profiles: [{ id: 3, name: "Mine" }] });
+    qc.setQueryData(["profiles"], { profiles: [], incoming_offers: [{ id: 11 }] });
+    qc.setQueryData(CALLS_KEY, { facets: { profiles: [] } });
     expect(stale(qc, ["profiles"])).toBe(false);
-    const { result } = renderHook(() => useTransferProfileOwner(3), { wrapper: wrapper(qc) });
-    await result.current.mutateAsync({ email: "g@umu.se", keep_read_access: false } as never);
+    const { result } = renderHook(() => useAcceptProfileOffer(), { wrapper: wrapper(qc) });
+    await result.current.mutateAsync(11);
     expect(stale(qc, ["profiles"])).toBe(true);
+    expect(stale(qc, CALLS_KEY)).toBe(true);
   });
 
-  it("a transfer leaves the dashboard's profile facet stale", async () => {
-    vi.spyOn(clientMod.api, "PUT").mockResolvedValue({
-      data: { outgoing_lost_read: true, owner: { user_id: 8, name: "G", email: "g@umu.se" } },
+  it("an offer leaves the profile detail stale, so the Ownership card shows it", async () => {
+    vi.spyOn(clientMod.api, "POST").mockResolvedValue({
+      data: { id: 21, status: "open", to_email: "g@umu.se", created_at: "2026-12-07T10:00:00Z" },
       error: undefined,
     } as never);
     const qc = new QueryClient();
-    qc.setQueryData(CALLS_KEY, { facets: { profiles: [{ id: 3, name: "Mine" }] } });
-    expect(stale(qc, CALLS_KEY)).toBe(false);
-    const { result } = renderHook(() => useTransferProfileOwner(3), { wrapper: wrapper(qc) });
-    await result.current.mutateAsync({ email: "g@umu.se", keep_read_access: false } as never);
-    expect(stale(qc, CALLS_KEY)).toBe(true);
+    qc.setQueryData(["profile", 3], { id: 3, offer: null });
+    expect(stale(qc, ["profile", 3])).toBe(false);
+    const { result } = renderHook(() => useOfferProfile(3), { wrapper: wrapper(qc) });
+    await result.current.mutateAsync({ email: "g@umu.se", keep_read_access: false });
+    expect(stale(qc, ["profile", 3])).toBe(true);
   });
 
   it("creating a profile leaves /settings' digest subscription list stale", async () => {

@@ -142,39 +142,86 @@ export function useReplaceProfileViewers(id: number) {
   });
 }
 
-// --- ownership transfer ----------------------------------------------------
+// --- handing a profile over: an offer the recipient accepts ---------------
+//
+// The owner (or an admin) offers and withdraws; NOTHING about the profile
+// changes until the recipient accepts. The recipient answers from their
+// Profiles page, where `GET /api/profiles` lists `incoming_offers`.
 
-export type ProfileTransferBody = components["schemas"]["ProfileTransferIn"];
+export type ProfileOffer = components["schemas"]["ProfileOfferOut"];
+export type IncomingOffer = components["schemas"]["IncomingOfferOut"];
+export type ProfileOfferBody = components["schemas"]["ProfileOfferIn"];
 
-/** PUT /api/profiles/{id}/owner. Owner-or-admin gated server-side
- *  (`_profile_for_edit`). `outgoing_lost_read` on the RESPONSE is the
- *  REALIZED outcome of this specific transfer -- distinct from the
- *  same-named field `useProfile` already exposes from `GET`, which is the
- *  HYPOTHETICAL read BEFORE the act (D17). Do not render one from the other. */
-export function useTransferProfileOwner(id: number) {
+/** POST /api/profiles/{id}/offer. The profile detail carries the offer, so it
+ *  is the one cache that goes stale: nothing else changed. */
+export function useOfferProfile(id: number) {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: async (body: ProfileTransferBody) =>
+    mutationFn: async (body: ProfileOfferBody) =>
       unwrap(
-        await api.PUT("/api/profiles/{profile_id}/owner", {
+        await api.POST("/api/profiles/{profile_id}/offer", {
           params: { path: { profile_id: id } },
           body,
         }),
       ),
-    // THREE caches, because the caller navigates away from this one.
-    // `ProfileTransferCard` goes to /profiles the moment this resolves, and a
-    // transfer with `keep_read_access: false` means the outgoing owner can no
-    // longer read what the pre-transfer list still names: clicking the entry
-    // answered "This profile isn't shared with you, or it doesn't exist"
-    // (review 2026-10-26 M-fe-3). `["calls"]` feeds the rail's profile picker
-    // and the dashboard's Profile facet from the same response, so it goes
-    // stale for exactly the same reason.
-    onSuccess: () =>
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["profile", id] }),
+  });
+}
+
+/** DELETE /api/profiles/{id}/offer?offer_id=…. Takes the id of the offer the
+ *  card SHOWS, so a stale tab cannot take back a newer offer. */
+export function useWithdrawProfileOffer(id: number) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async (offerId: number) =>
+      unwrap(
+        await api.DELETE("/api/profiles/{profile_id}/offer", {
+          params: { path: { profile_id: id }, query: { offer_id: offerId } },
+        }),
+      ),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["profile", id] }),
+  });
+}
+
+/** POST /api/profile-offers/{offer_id}/accept. Ownership moves, so every
+ *  cache that names the caller's profiles goes stale: the list (and its
+ *  incoming offers), the profile itself, the dashboard's Profile facet
+ *  (built from ["calls"]) and the digest's subscription list.
+ *
+ *  Navigate after an accept from the PAGE that calls this (ProfilesList),
+ *  never from a per-call onSuccess inside the offer's card: the awaited
+ *  refetch below removes that card, and TanStack Query skips a per-call
+ *  onSuccess once its component has unmounted (outside review 2026-12-07). */
+export function useAcceptProfileOffer() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async (offerId: number) =>
+      unwrap(
+        await api.POST("/api/profile-offers/{offer_id}/accept", {
+          params: { path: { offer_id: offerId } },
+        }),
+      ),
+    onSuccess: (out) =>
       Promise.all([
-        qc.invalidateQueries({ queryKey: ["profile", id] }),
         qc.invalidateQueries({ queryKey: ["profiles"] }),
+        qc.invalidateQueries({ queryKey: ["profile", out.profile_id] }),
         qc.invalidateQueries({ queryKey: ["calls"] }),
+        qc.invalidateQueries({ queryKey: ["me-settings"] }),
       ]),
+  });
+}
+
+/** POST /api/profile-offers/{offer_id}/decline. Only the list changes. */
+export function useDeclineProfileOffer() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async (offerId: number) =>
+      unwrap(
+        await api.POST("/api/profile-offers/{offer_id}/decline", {
+          params: { path: { offer_id: offerId } },
+        }),
+      ),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["profiles"] }),
   });
 }
 

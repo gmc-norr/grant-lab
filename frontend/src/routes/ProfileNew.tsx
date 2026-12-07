@@ -28,7 +28,7 @@ export function ProfileNew() {
     e.preventDefault();
     const body: ProfileCreateBody = {
       name, kind, level: "", orcids, names_affiliations: namesAffiliations,
-      pasted_grants: pastedGrants, mission_text: missionText, ...struct,
+      pasted_grants: pastedGrants, mission_text: missionText, fill: "draft", ...struct,
     };
     create.mutate(body, { onSuccess: (out) => navigate(`/profiles/${out.id}/edit`) });
   }

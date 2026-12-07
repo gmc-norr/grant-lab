@@ -1,4 +1,6 @@
-import { screen } from "@testing-library/react";
+import { screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, expect, it, vi } from "vitest";
 
 import * as clientMod from "../api/client";
@@ -61,4 +63,125 @@ it("labels each profile Owner or Shared, and offers Edit only where it works", a
   const edits = screen.getAllByRole("link", { name: "Edit" });
   expect(edits).toHaveLength(1);
   expect(edits[0]).toHaveAttribute("href", "/profiles/1/edit");
+});
+
+const INCOMING = {
+  id: 11,
+  profile_id: 5,
+  profile_name: "Pathology AI",
+  from_name: "Ana",
+  created_at: "2026-12-07T10:00:00Z",
+};
+
+function LocationProbe() {
+  return <span data-testid="loc">{useLocation().pathname}</span>;
+}
+
+function renderListWithRoutes() {
+  return renderWithProviders(
+    <>
+      <Routes>
+        <Route path="/profiles" element={<ProfilesList />} />
+        <Route path="/profiles/:id" element={<span>profile page</span>} />
+      </Routes>
+      <LocationProbe />
+    </>,
+    { route: "/profiles" },
+  );
+}
+
+it("shows offers for you above the list, even with no profiles yet", async () => {
+  vi.spyOn(clientMod.api, "GET").mockResolvedValue({
+    data: { profiles: [], incoming_offers: [INCOMING] },
+    error: undefined,
+  } as never);
+  renderWithProviders(<ProfilesList />);
+  expect(await screen.findByRole("heading", { level: 2, name: "Offers for you" })).toBeInTheDocument();
+  expect(screen.getByText(/Ana wants to hand you the profile/)).toBeInTheDocument();
+  expect(screen.getByRole("heading", { level: 2, name: "No profiles yet" })).toBeInTheDocument();
+});
+
+// Outside review 2026-12-07. The accept hook awaits a refetch of this list,
+// and the refetched list no longer holds the offer, so the offer's card
+// UNMOUNTS before the mutation settles. A navigate() in a per-call onSuccess
+// inside that card was skipped: the accept succeeded and the user stayed put.
+// The second GET below really drops the offer, so that design fails here.
+it("Accept opens the profile, though the refetch removes the offer's card", async () => {
+  const get = vi.spyOn(clientMod.api, "GET");
+  get.mockResolvedValueOnce({
+    data: { profiles: [], incoming_offers: [INCOMING] },
+    error: undefined,
+  } as never);
+  get.mockResolvedValue({
+    data: {
+      profiles: [
+        {
+          id: 5,
+          name: "Pathology AI",
+          kind: "individual",
+          level: null,
+          areas_count: 0,
+          budget_currency: null,
+          description: "",
+          is_owner: true,
+          can_edit: true,
+        },
+      ],
+      incoming_offers: [],
+    },
+    error: undefined,
+  } as never);
+  const post = vi.spyOn(clientMod.api, "POST").mockResolvedValue({
+    data: { profile_id: 5, outgoing_lost_read: true, owner: { user_id: 2, name: "Me", email: "me@umu.se" } },
+    error: undefined,
+  } as never);
+  renderListWithRoutes();
+  await userEvent.click(await screen.findByRole("button", { name: "Accept" }));
+  await waitFor(() =>
+    expect(post).toHaveBeenCalledWith("/api/profile-offers/{offer_id}/accept", {
+      params: { path: { offer_id: 11 } },
+    }),
+  );
+  await waitFor(() => expect(screen.getByTestId("loc")).toHaveTextContent("/profiles/5"));
+  // The list really was refetched (the card really went away) before the page moved.
+  expect(get.mock.calls.length).toBeGreaterThanOrEqual(2);
+});
+
+it("Decline answers the offer and stays on the page", async () => {
+  vi.spyOn(clientMod.api, "GET").mockResolvedValue({
+    data: { profiles: [], incoming_offers: [INCOMING] },
+    error: undefined,
+  } as never);
+  const post = vi
+    .spyOn(clientMod.api, "POST")
+    .mockResolvedValue({ data: { id: 11, status: "declined" }, error: undefined } as never);
+  renderListWithRoutes();
+  await userEvent.click(await screen.findByRole("button", { name: "Decline" }));
+  await waitFor(() =>
+    expect(post).toHaveBeenCalledWith("/api/profile-offers/{offer_id}/decline", {
+      params: { path: { offer_id: 11 } },
+    }),
+  );
+  expect(screen.getByTestId("loc")).toHaveTextContent(/^\/profiles$/);
+});
+
+it("shows the server's reason on the refused offer's card, and stays on the page", async () => {
+  vi.spyOn(clientMod.api, "GET").mockResolvedValue({
+    data: { profiles: [], incoming_offers: [INCOMING] },
+    error: undefined,
+  } as never);
+  vi.spyOn(clientMod.api, "POST").mockResolvedValue({
+    data: undefined,
+    error: {
+      error: {
+        code: "conflict",
+        message: "You already own a profile with this name. Rename yours, then accept.",
+      },
+    },
+    response: { status: 409, ok: false },
+  } as never);
+  renderListWithRoutes();
+  await userEvent.click(await screen.findByRole("button", { name: "Accept" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(/rename yours, then accept/i);
+  expect(screen.getByTestId("loc")).toHaveTextContent(/^\/profiles$/);
 });

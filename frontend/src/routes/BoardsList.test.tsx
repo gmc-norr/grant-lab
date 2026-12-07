@@ -103,7 +103,7 @@ it("creating a board POSTs the form and navigates to its detail page", async () 
   expect(post).toHaveBeenCalledWith(BOARDS_PATH, {
     body: { title: "New wall", profile_id: 9, orientation: "portrait" },
   });
-  // Same reason as ProfileTransferCard: the probe renders on BOTH routes, so
+  // Same reason as the profile Ownership card: the probe renders on BOTH routes, so
   // findBy* resolves before the navigation lands. Retry the assertion.
   await waitFor(() => {
     expect(screen.getByTestId("loc")).toHaveTextContent("/boards/42");

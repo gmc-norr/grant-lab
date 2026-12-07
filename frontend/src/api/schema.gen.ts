@@ -1044,6 +1044,65 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/profile-offers/{offer_id}/accept": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Accept Profile Offer
+         * @description The recipient accepts: ownership moves, in ONE transaction.
+         *
+         *     Ownership is load-bearing in SEVEN places -- `readable_profile_ids`'s owner
+         *     arm (web/profile_access.py), `_profile_for_edit`, `get_profile`,
+         *     `update_profile`, `replace_profile_viewers`, `add_profile_viewer`, and
+         *     `get_call_detail`'s profile resolution (web/api/calls.py) -- which is why
+         *     this is one transaction and not four endpoints.
+         *
+         *     A name clash (the recipient already owns an active profile with this name,
+         *     which uq_profiles_active_owner_name forbids) is told to the RECIPIENT, who
+         *     knows their own profile names, and the offer stays open. The pre-check
+         *     gives the message; the IntegrityError converter catches the race where the
+         *     recipient creates a same-named profile meanwhile. It wraps the whole
+         *     `with` block, not session.commit(): the breach surfaces at the next
+         *     AUTOFLUSH, several statements before any commit.
+         *
+         *     Not extracted into a helper: tests/architecture/
+         *     test_profile_access_single_source.py exempts THIS function by name from the
+         *     ProfileViewer ban, because it moves viewer rows.
+         */
+        post: operations["accept_profile_offer_api_profile_offers__offer_id__accept_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/profile-offers/{offer_id}/decline": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Decline Profile Offer
+         * @description The recipient says no. Nothing about the profile changes; the sender
+         *     sees "declined" and nothing more.
+         */
+        post: operations["decline_profile_offer_api_profile_offers__offer_id__decline_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/profiles": {
         parameters: {
             query?: never;
@@ -1120,7 +1179,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/profiles/{profile_id}/owner": {
+    "/api/profiles/{profile_id}/offer": {
         parameters: {
             query?: never;
             header?: never;
@@ -1128,34 +1187,33 @@ export interface paths {
             cookie?: never;
         };
         get?: never;
+        put?: never;
         /**
-         * Transfer Profile Owner
-         * @description Move a profile to another user. Owner-or-admin, via `_profile_for_edit`'s
-         *     own check; `update_profile` inlines the same ladder rather than calling it.
+         * Offer Profile
+         * @description Offer this profile to another user. NOTHING about the profile changes:
+         *     the owner stays the owner, and keeps paying for its matching, until the
+         *     recipient accepts (spec Part 3, steps 1-2).
          *
-         *     The admin arm is not a convenience: the case that motivated this is an owner
-         *     who can no longer log in, so only an admin can act.
-         *
-         *     Ownership is load-bearing in SEVEN places -- `readable_profile_ids`'s owner
-         *     arm (web/profile_access.py), `_profile_for_edit`, `get_profile`,
-         *     `update_profile`, `replace_profile_viewers`, `add_profile_viewer`, and
-         *     `get_call_detail`'s profile resolution (web/api/calls.py) -- which is why
-         *     this is one transaction and not four endpoints. Cited by name: the numeric
-         *     version of this list was already approximate at the base commit (one entry
-         *     pointed at a decorator, another at a parameter) and this branch shifted
-         *     every one of them.
-         *
-         *     Recipient eligibility is `status == 'active'` and nothing narrower: an
-         *     unshared private profile has no viewer rows at all, so a
-         *     viewers-only rule would make transfer impossible for exactly the case it
-         *     exists for. The refusal is ONE generic 400 for unknown, inactive and
-         *     ineligible alike -- mirroring add_profile_viewer's own generic-400 rationale
-         *     (:667-669), not replace_profile_viewers' silent-drop shape (:600-601), so
-         *     this is not a directory of who has an account.
+         *     ONE generic 400 for an unknown, inactive or current-owner recipient, as the
+         *     one-step transfer it replaced (PUT /owner, removed 2026-12-07) had: this
+         *     route is not a directory of who has an account. No name check here. A
+         *     name clash is the recipient's to resolve when they accept, so the sender
+         *     learns nothing about the recipient's profiles (tests/test_api_profile_name_privacy.py, gate 11).
          */
-        put: operations["transfer_profile_owner_api_profiles__profile_id__owner_put"];
-        post?: never;
-        delete?: never;
+        post: operations["offer_profile_api_profiles__profile_id__offer_post"];
+        /**
+         * Withdraw Profile Offer
+         * @description The owner (or an admin) takes back the offer the card shows.
+         *
+         *     `offer_id` (a query parameter) names THAT offer. Without it, a tab still
+         *     showing an offer withdrawn elsewhere took back whatever was open now,
+         *     which could be a newer offer to someone else (outside review 2026-12-07).
+         *     The offer is read after _profile_for_edit has locked the profile row, so
+         *     this cannot interleave with an accept. 404 for an id that is not an offer
+         *     on this profile; 409 for one that is no longer open. Nothing about the
+         *     profile changes.
+         */
+        delete: operations["withdraw_profile_offer_api_profiles__profile_id__offer_delete"];
         options?: never;
         head?: never;
         patch?: never;
@@ -2102,6 +2160,29 @@ export interface components {
             /** Items */
             items: components["schemas"]["HiddenCallOut"][];
         };
+        /**
+         * IncomingOfferOut
+         * @description An open handover offer addressed to the caller, for their Profiles page.
+         *
+         *     The recipient usually cannot READ the profile yet (it is private until they
+         *     accept). Its name and who sent it are the point of the offer, and are all
+         *     this shows.
+         */
+        IncomingOfferOut: {
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** From Name */
+            from_name: string;
+            /** Id */
+            id: number;
+            /** Profile Id */
+            profile_id: number;
+            /** Profile Name */
+            profile_name: string;
+        };
         /** LoginIn */
         LoginIn: {
             /** Email */
@@ -2128,6 +2209,30 @@ export interface components {
                 [key: string]: boolean;
             };
             user: components["schemas"]["UserOut"];
+        };
+        /**
+         * OfferAcceptOut
+         * @description `outgoing_lost_read` is the REALIZED outcome for the previous owner,
+         *     computed after any keep-read-access row is written -- unlike the
+         *     same-named field on `GET /api/profiles/{id}`, which is the hypothetical
+         *     asked BEFORE the act (D17).
+         */
+        OfferAcceptOut: {
+            /** Outgoing Lost Read */
+            outgoing_lost_read: boolean;
+            owner: components["schemas"]["ProfileViewerOut"];
+            /** Profile Id */
+            profile_id: number;
+        };
+        /** OfferDeclineOut */
+        OfferDeclineOut: {
+            /** Id */
+            id: number;
+            /**
+             * Status
+             * @constant
+             */
+            status: "declined";
         };
         /** PaginationOut */
         PaginationOut: {
@@ -2169,6 +2274,12 @@ export interface components {
              * @default
              */
             country: string;
+            /**
+             * Fill
+             * @default draft
+             * @enum {string}
+             */
+            fill: "draft" | "by_hand";
             /**
              * Funder Exclusions
              * @default
@@ -2291,6 +2402,7 @@ export interface components {
             must_include: string[];
             /** Name */
             name: string;
+            offer: components["schemas"]["ProfileOfferOut"] | null;
             /** Org Type */
             org_type: string | null;
             /** Outgoing Lost Read */
@@ -2349,8 +2461,8 @@ export interface components {
             /** Name */
             name: string;
         };
-        /** ProfileTransferIn */
-        ProfileTransferIn: {
+        /** ProfileOfferIn */
+        ProfileOfferIn: {
             /** Email */
             email: string;
             /**
@@ -2360,18 +2472,27 @@ export interface components {
             keep_read_access: boolean;
         };
         /**
-         * ProfileTransferOut
-         * @description `outgoing_lost_read` here is the REALIZED outcome of this transfer,
-         *     computed after any `keep_read_access` row already exists -- unlike the
-         *     same-named field on `GET /api/profiles/{id}` (`ProfileDetailOut`), which is
-         *     the HYPOTHETICAL "would leaving cost the owner read" computed BEFORE the
-         *     act, so a transfer with `keep_read_access=True` can return `False` here for
-         *     a profile where the pre-transfer `GET` returned `True`.
+         * ProfileOfferOut
+         * @description What the sender (the owner, or an admin) sees of a handover offer: to
+         *     whom, when, and one of four words. Never WHY a recipient has not accepted:
+         *     a name clash is told only to the recipient (per-user keys spec, Part 3,
+         *     step 5). A Literal, so the generated TS type is the union.
          */
-        ProfileTransferOut: {
-            /** Outgoing Lost Read */
-            outgoing_lost_read: boolean;
-            owner: components["schemas"]["ProfileViewerOut"];
+        ProfileOfferOut: {
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Id */
+            id: number;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "open" | "accepted" | "declined" | "withdrawn";
+            /** To Email */
+            to_email: string;
         };
         /** ProfileUpdateIn */
         ProfileUpdateIn: {
@@ -2450,6 +2571,8 @@ export interface components {
              * @default
              */
             must_include: string;
+            /** Name */
+            name?: string | null;
             /**
              * Org Type
              * @default
@@ -2528,6 +2651,8 @@ export interface components {
         };
         /** ProfilesListOut */
         ProfilesListOut: {
+            /** Incoming Offers */
+            incoming_offers: components["schemas"]["IncomingOfferOut"][];
             /** Profiles */
             profiles: components["schemas"]["ProfileListItemOut"][];
         };
@@ -8537,6 +8662,230 @@ export interface operations {
             };
         };
     };
+    accept_profile_offer_api_profile_offers__offer_id__accept_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                offer_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OfferAcceptOut"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Method Not Allowed */
+            405: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Request Entity Too Large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Too Many Requests */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    decline_profile_offer_api_profile_offers__offer_id__decline_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                offer_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OfferDeclineOut"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Method Not Allowed */
+            405: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Request Entity Too Large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Too Many Requests */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
     list_profiles_api_profiles_get: {
         parameters: {
             query?: never;
@@ -9218,7 +9567,7 @@ export interface operations {
             };
         };
     };
-    transfer_profile_owner_api_profiles__profile_id__owner_put: {
+    offer_profile_api_profiles__profile_id__offer_post: {
         parameters: {
             query?: never;
             header?: never;
@@ -9229,7 +9578,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["ProfileTransferIn"];
+                "application/json": components["schemas"]["ProfileOfferIn"];
             };
         };
         responses: {
@@ -9239,7 +9588,121 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ProfileTransferOut"];
+                    "application/json": components["schemas"]["ProfileOfferOut"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Method Not Allowed */
+            405: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Request Entity Too Large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Too Many Requests */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    withdraw_profile_offer_api_profiles__profile_id__offer_delete: {
+        parameters: {
+            query: {
+                offer_id: number;
+            };
+            header?: never;
+            path: {
+                profile_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProfileOfferOut"];
                 };
             };
             /** @description Bad Request */

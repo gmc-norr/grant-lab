@@ -102,25 +102,25 @@ it("mounts the sharing card for an owner", async () => {
 });
 
 // MINOR 4: pins that ProfileDetail forwards the payload's OWN
-// outgoing_lost_read to the transfer card, rather than re-deriving it from
+// outgoing_lost_read to the handover card, rather than re-deriving it from
 // can_edit (also true for a non-owner admin) -- exactly the bug the
 // design note records having shipped once. The negative case below is the
 // one that actually distinguishes the two: an `outgoingLostRead={p.can_edit}`
 // regression would still pass the positive case (both true here) but would
 // wrongly warn in the negative one.
-it("passes outgoing_lost_read=true through to the transfer card", async () => {
+it("passes outgoing_lost_read=true through to the handover card", async () => {
   renderDetail({ ...DETAIL, can_edit: true, outgoing_lost_read: true });
-  expect(await screen.findByRole("heading", { name: /transfer ownership/i })).toBeInTheDocument();
+  expect(await screen.findByRole("heading", { name: /hand over this profile/i })).toBeInTheDocument();
   expect(
-    screen.getByText(/you will lose access to this profile once it is transferred/i),
+    screen.getByText(/if they accept, you will lose access to this profile/i),
   ).toBeInTheDocument();
 });
 
 it("does NOT warn when outgoing_lost_read is false, even though can_edit is true", async () => {
   renderDetail({ ...DETAIL, can_edit: true, outgoing_lost_read: false });
-  expect(await screen.findByRole("heading", { name: /transfer ownership/i })).toBeInTheDocument();
+  expect(await screen.findByRole("heading", { name: /hand over this profile/i })).toBeInTheDocument();
   expect(
-    screen.queryByText(/you will lose access to this profile once it is transferred/i),
+    screen.queryByText(/if they accept, you will lose access to this profile/i),
   ).toBeNull();
 });
 

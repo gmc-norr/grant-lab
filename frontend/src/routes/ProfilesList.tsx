@@ -1,7 +1,9 @@
 import { Anchor, Badge, Box, Button, Card, Group, Stack, Text, Title } from "@mantine/core";
-import { Link } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 
-import { useProfilesList } from "../api/profiles";
+import { apiErrorMessage } from "../api/client";
+import { useAcceptProfileOffer, useDeclineProfileOffer, useProfilesList } from "../api/profiles";
+import { IncomingOfferCard } from "./IncomingOfferCard";
 
 /** "organizational_unit" -> "Organizational unit": the wire value is an enum
  *  name, not a word a researcher should be shown. */
@@ -11,6 +13,12 @@ function kindLabel(kind: string): string {
 }
 
 export function ProfilesList() {
+  // The page, not the offer's card, owns Accept and Decline: the card is gone
+  // by the time an accept settles (see IncomingOfferCard), while this page
+  // stays mounted as its list refetches.
+  const navigate = useNavigate();
+  const accept = useAcceptProfileOffer();
+  const decline = useDeclineProfileOffer();
   const { data, isLoading, isError } = useProfilesList();
   if (isLoading) return <Text p="md">Loading…</Text>;
   if (isError || !data)
@@ -20,6 +28,7 @@ export function ProfilesList() {
       </Text>
     );
   const profiles = data.profiles;
+  const offers = data.incoming_offers ?? []; // older mocks and caches may lack it
   return (
     <Box component="main" maw="56rem" mx="auto" px="xs" pt="md" pb="xl">
       <Group justify="space-between" align="flex-start" wrap="nowrap" gap="md">
@@ -38,6 +47,32 @@ export function ProfilesList() {
           </Button>
         )}
       </Group>
+      {offers.length > 0 && (
+        <Stack gap="sm" mt="lg">
+          <Title order={2} size="h4">
+            Offers for you
+          </Title>
+          {offers.map((o) => (
+            <IncomingOfferCard
+              key={o.id}
+              offer={o}
+              busy={accept.isPending || decline.isPending}
+              acceptError={
+                accept.isError && accept.variables === o.id
+                  ? apiErrorMessage(accept.error, "Couldn't accept this offer.")
+                  : null
+              }
+              declineFailed={decline.isError && decline.variables === o.id}
+              onAccept={() =>
+                accept.mutate(o.id, {
+                  onSuccess: (out) => navigate(`/profiles/${out.profile_id}`),
+                })
+              }
+              onDecline={() => decline.mutate(o.id)}
+            />
+          ))}
+        </Stack>
+      )}
       {profiles.length === 0 ? (
         <Stack align="center" gap="xs" py="xl" c="dimmed">
           <Title order={2} size="h3">No profiles yet</Title>
