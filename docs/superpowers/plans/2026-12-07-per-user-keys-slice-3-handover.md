@@ -22,6 +22,13 @@ React 19 + Mantine + TanStack Query, vitest.
 Part 3 ("No key yet" and "Handing a profile over"), contract test 10, the ownership half of contract
 test 3, and build-order slice 3. Slices 1 (keys) and 2 (funders) are merged on local master at `af47e901`.
 
+**Revision 2 (2026-12-07), after an outside review.** Six findings, all checked against the code and
+applied: a profile can be renamed (new Task 3b, and a box in Task 6), so a recipient told "Rename yours,
+then accept" can do it; Withdraw names the offer it means (Task 2); the page, not the disappearing card,
+navigates after Accept (Task 5); the accept-lock test checks WHICH statement waits (Task 3); the two old
+ProfileDetail tests are updated (Task 5); `git add` no longer names removed paths, and the counts are
+corrected (the deleted backend file holds 16 tests, not 15).
+
 **Where this plan departs from the spec's wording, and why** (each is the user's to overrule):
 
 1. **No money sentence on the offer yet.** The spec's offer text says "its matching is paid from your
@@ -47,6 +54,11 @@ test 3, and build-order slice 3. Slices 1 (keys) and 2 (funders) are merged on l
    but not closed (gate 11 in `tests/test_api_profile_name_privacy.py` says so). Now the offer never
    checks names; the clash is told only to the recipient, at Accept, and the offer stays open. Gate 11 is
    rewritten to pin the closed version.
+7. **A profile can be renamed from its Edit page.** The spec tells a recipient with a name clash to
+   rename theirs and accept, but nothing could rename a profile: `PUT /api/profiles/{id}` had no name
+   field and the Edit page had no name box. Task 3b adds an optional `name` to that route; Task 6 adds a
+   "Profile name" box. The name is part of the rank fingerprint (`profiles/fingerprint.py`) and of the
+   ranking prompt, so a rename re-rates the profile's calls, as any edit to a ranked field already does.
 
 **Carried into slice 4 (not changed here):** Accept writes `profiles.created_by`, which fires the
 `onupdate` on `profiles.updated_at`. The freshness rule's legacy arm reads `updated_at`, so a handover
@@ -63,7 +75,11 @@ whether that is wanted (live on 2026-12-04: 17 of 843 rankings were legacy-stamp
 - The refusal for an unknown, inactive or current-owner recipient is ONE generic 400, `"could not offer
   profile"`, byte-for-byte the same body for all three. The offer route never checks profile names.
 - A name clash is told only to the recipient, at Accept: 409, `"You already own a profile with this name.
-  Rename yours, then accept."` The offer stays open.
+  Rename yours, then accept."` The offer stays open, and the recipient can rename theirs (Task 3b) and
+  accept the SAME offer.
+- Withdraw names its offer: `DELETE /api/profiles/{id}/offer?offer_id=…`. 404 `"offer not found"` for
+  an id that is not an offer on this profile; 409 `"this offer is no longer open"` for a closed one. It
+  never takes back an offer other than the one named.
 - Lock order everywhere: the PROFILE row first (`SELECT … FOR UPDATE`), then the offer row. The owner's
   routes get the profile lock from `_profile_for_edit`; the recipient's from `_open_offer_for_recipient`.
 - Owner-or-admin for offer and withdraw, through `web/api/profiles.py::_profile_for_edit` (a viewer gets
@@ -486,8 +502,10 @@ Backend delta for this task: **+6**.
 - Produces:
   - `POST /api/profiles/{profile_id}/offer`, body `ProfileOfferIn {email: str, keep_read_access: bool = False}`,
     returns `ProfileOfferOut`.
-  - `DELETE /api/profiles/{profile_id}/offer`, returns `ProfileOfferOut` with `status: "withdrawn"`.
-  - `ProfileOfferOut {status: Literal["open","accepted","declined","withdrawn"], to_email: str, created_at: datetime}`.
+  - `DELETE /api/profiles/{profile_id}/offer?offer_id={id}` (a required query parameter), returns
+    `ProfileOfferOut` with `status: "withdrawn"`. 404 `"offer not found"` when the id is not an offer on
+    this profile; 409 `"this offer is no longer open"` when it is closed.
+  - `ProfileOfferOut {id: int, status: Literal["open","accepted","declined","withdrawn"], to_email: str, created_at: datetime}`.
   - `ProfileDetailOut.offer: ProfileOfferOut | None`.
   - Python names: `offer_profile`, `withdraw_profile_offer`, `_latest_offer_for_owner`, `ProfileOfferIn`,
     `ProfileOfferOut`, `_OFFER_REFUSED = "could not offer profile"`,
@@ -585,12 +603,13 @@ def _open_offer_id(sf, pid: int) -> int | None:
 def _offer(sf, client_for, actor_id: int, pid: int, email: str, *, keep: bool = False) -> int:
     """Offer `pid` to `email` as `actor_id`; return the open offer's id.
 
-    The sender's response carries no id on purpose (the sender never needs
-    one), so the id is read from the table."""
+    Read from the table AND checked against the response, so a response id
+    that named the wrong row fails here."""
     r = client_for(actor_id).post(OFFER.format(pid), json={"email": email, "keep_read_access": keep})
     assert r.status_code == 200, r.text
     offer_id = _open_offer_id(sf, pid)
     assert offer_id is not None
+    assert r.json()["id"] == offer_id
     return offer_id
 
 
@@ -729,16 +748,16 @@ def test_the_owner_or_an_admin_can_withdraw_and_the_recipient_cannot(
     before = _state(sf, pid)
 
     # The recipient cannot read a private profile they do not own yet: 404.
-    _offer(sf, client_for, owner, pid, "bob@umu.se")
-    r = client_for(bob).delete(OFFER.format(pid))
+    first = _offer(sf, client_for, owner, pid, "bob@umu.se")
+    r = client_for(bob).delete(OFFER.format(pid), params={"offer_id": first})
     assert r.status_code == 404, r.text
-    assert _open_offer_id(sf, pid) is not None
+    assert _open_offer_id(sf, pid) == first
 
     for actor in (owner, admin):
         offer_id = _open_offer_id(sf, pid) or _offer(sf, client_for, owner, pid, "bob@umu.se")
-        r = client_for(actor).delete(OFFER.format(pid))
+        r = client_for(actor).delete(OFFER.format(pid), params={"offer_id": offer_id})
         assert r.status_code == 200, r.text
-        assert r.json()["status"] == "withdrawn"
+        assert (r.json()["id"], r.json()["status"]) == (offer_id, "withdrawn")
         assert r.json()["to_email"] == "bob@umu.se"
         with sf() as s:
             offer = s.get(ProfileHandoverOffer, offer_id)
@@ -747,14 +766,43 @@ def test_the_owner_or_an_admin_can_withdraw_and_the_recipient_cannot(
     assert _state(sf, pid) == before
 
 
-def test_withdrawing_when_nothing_is_open_is_404(pg_session_factory, client_for):
+def test_withdrawing_an_offer_that_is_not_open_is_refused(pg_session_factory, client_for):
     sf = pg_session_factory
     owner = _user(sf, "owner@umu.se")
+    _user(sf, "bob@umu.se")
     pid = _profile(sf, owner)
+    other = _profile(sf, owner, name="Other")
+    offer_id = _offer(sf, client_for, owner, pid, "bob@umu.se")
+    c = client_for(owner)
+    assert c.delete(OFFER.format(pid), params={"offer_id": offer_id}).status_code == 200
 
-    r = client_for(owner).delete(OFFER.format(pid))
-    assert r.status_code == 404, r.text
-    assert r.json()["error"]["message"] == "no open offer"
+    again = c.delete(OFFER.format(pid), params={"offer_id": offer_id})
+    assert again.status_code == 409, again.text
+    assert again.json()["error"]["message"] == "this offer is no longer open"
+
+    # An id from ANOTHER profile is not this profile's offer, even for its owner.
+    wrong = c.delete(OFFER.format(other), params={"offer_id": offer_id})
+    assert wrong.status_code == 404, wrong.text
+    assert wrong.json()["error"]["message"] == "offer not found"
+
+
+def test_a_stale_withdraw_does_not_take_back_the_next_offer(pg_session_factory, client_for):
+    """Outside review 2026-12-07. One tab withdraws Bob's offer and offers the
+    profile to Cat. A second tab still shows Bob's offer and clicks Withdraw.
+    That click names Bob's offer, so it must not take back Cat's."""
+    sf = pg_session_factory
+    owner = _user(sf, "owner@umu.se")
+    _user(sf, "bob@umu.se")
+    _user(sf, "cat@umu.se")
+    pid = _profile(sf, owner)
+    c = client_for(owner)
+    to_bob = _offer(sf, client_for, owner, pid, "bob@umu.se")
+    assert c.delete(OFFER.format(pid), params={"offer_id": to_bob}).status_code == 200
+    to_cat = _offer(sf, client_for, owner, pid, "cat@umu.se")
+
+    stale = c.delete(OFFER.format(pid), params={"offer_id": to_bob})
+    assert stale.status_code == 409, stale.text
+    assert _open_offer_id(sf, pid) == to_cat
 
 
 def test_only_someone_who_can_edit_sees_the_offer(pg_session_factory, client_for):
@@ -774,7 +822,7 @@ def test_only_someone_who_can_edit_sees_the_offer(pg_session_factory, client_for
     assert (mine["status"], mine["to_email"]) == ("open", "bob@umu.se")
     assert client_for(viewer).get(f"/api/profiles/{pid}").json()["offer"] is None
 
-    client_for(owner).delete(OFFER.format(pid))
+    client_for(owner).delete(OFFER.format(pid), params={"offer_id": mine["id"]})
     after = client_for(owner).get(f"/api/profiles/{pid}").json()["offer"]
     assert (after["status"], after["to_email"]) == ("withdrawn", "bob@umu.se")
 ```
@@ -787,7 +835,7 @@ def test_only_someone_who_can_edit_sees_the_offer(pg_session_factory, client_for
 cd $W && uv run pytest tests/test_api_profile_handover.py -q 2>&1 | tail -3
 ```
 
-Expected: 9 failed (the route answers 404 `Not Found` or 405; `offer` is missing from the detail).
+Expected: 10 failed (the route answers 404 `Not Found` or 405; `offer` is missing from the detail).
 
 - [ ] **Step 3: Add the response model and the detail field**
 
@@ -804,6 +852,9 @@ class ProfileOfferOut(BaseModel):
     a name clash is told only to the recipient (per-user keys spec, Part 3,
     step 5). A Literal, so the generated TS type is the union."""
 
+    # So Withdraw can name the offer the card SHOWS. Without it, a stale tab
+    # took back whatever offer was open now (outside review 2026-12-07).
+    id: int
     status: Literal["open", "accepted", "declined", "withdrawn"]
     to_email: str
     created_at: datetime
@@ -842,7 +893,12 @@ def _latest_offer_for_owner(session, p: Profile) -> ProfileOfferOut | None:
     if offer.from_user_id != p.created_by:
         return None
     return ProfileOfferOut.model_validate(
-        {"status": offer.status, "to_email": to_email, "created_at": offer.created_at}
+        {
+            "id": offer.id,
+            "status": offer.status,
+            "to_email": to_email,
+            "created_at": offer.created_at,
+        }
     )
 ```
 
@@ -936,7 +992,12 @@ def offer_profile(
             session.commit()
             session.refresh(offer)
             out = ProfileOfferOut.model_validate(
-                {"status": offer.status, "to_email": target.email, "created_at": offer.created_at}
+                {
+                    "id": offer.id,
+                    "status": offer.status,
+                    "to_email": target.email,
+                    "created_at": offer.created_at,
+                }
             )
     except IntegrityError as e:
         # The partial unique index: a second open offer that got past the check
@@ -950,26 +1011,36 @@ def offer_profile(
 def withdraw_profile_offer(
     request: Request,
     profile_id: int,
+    offer_id: int,
     user: User = Depends(get_current_user),  # noqa: B008
 ):
-    """The owner (or an admin) takes back an open offer. Nothing about the
-    profile changes. 404 when there is no open offer to take back."""
+    """The owner (or an admin) takes back the offer the card shows.
+
+    `offer_id` (a query parameter) names THAT offer. Without it, a tab still
+    showing an offer withdrawn elsewhere took back whatever was open now,
+    which could be a newer offer to someone else (outside review 2026-12-07).
+    The offer is read after _profile_for_edit has locked the profile row, so
+    this cannot interleave with an accept. 404 for an id that is not an offer
+    on this profile; 409 for one that is no longer open. Nothing about the
+    profile changes."""
     sf = request.app.state.session_factory
     with sf() as session:
         p = _profile_for_edit(session, profile_id=profile_id, user=user)
-        offer = session.scalar(
-            select(ProfileHandoverOffer).where(
-                ProfileHandoverOffer.profile_id == p.id,
-                ProfileHandoverOffer.status == "open",
-            )
-        )
-        if offer is None:
-            raise HTTPException(status_code=404, detail="no open offer")
+        offer = session.get(ProfileHandoverOffer, offer_id)
+        if offer is None or offer.profile_id != p.id:
+            raise HTTPException(status_code=404, detail="offer not found")
+        if offer.status != "open":
+            raise HTTPException(status_code=409, detail="this offer is no longer open")
         offer.status, offer.resolved_at = "withdrawn", datetime.now(UTC)
         to_email = session.scalar(select(User.email).where(User.id == offer.to_user_id))
         session.commit()
         out = ProfileOfferOut.model_validate(
-            {"status": "withdrawn", "to_email": to_email, "created_at": offer.created_at}
+            {
+                "id": offer.id,
+                "status": "withdrawn",
+                "to_email": to_email,
+                "created_at": offer.created_at,
+            }
         )
     return out
 ```
@@ -1052,6 +1123,17 @@ cd $W && cp /tmp/s3-profiles.bak src/grant_lab/web/api/profiles.py && cmp /tmp/s
 Expected: `exit=1` (the database refuses the self-offer, which surfaces as a 409 or a 500, not the
 generic 400), then `RESTORED`.
 
+Mutation B2, a withdraw that ignores the offer it names (the stale-tab bug): in `withdraw_profile_offer`,
+change `offer = session.get(ProfileHandoverOffer, offer_id)` to
+`offer = session.scalar(select(ProfileHandoverOffer).where(ProfileHandoverOffer.profile_id == p.id, ProfileHandoverOffer.status == "open"))`.
+
+```bash
+cd $W && PYTHONDONTWRITEBYTECODE=1 uv run pytest tests/test_api_profile_handover.py -q -p no:cacheprovider -k "stale_withdraw" > /tmp/s3-m3b.log 2>&1; echo "exit=$?"; tail -3 /tmp/s3-m3b.log
+cd $W && cp /tmp/s3-profiles.bak src/grant_lab/web/api/profiles.py && cmp /tmp/s3-profiles.bak src/grant_lab/web/api/profiles.py && echo RESTORED
+```
+
+Expected: `exit=1` (the stale click takes back Cat's offer and answers 200), then `RESTORED`.
+
 - [ ] **Step 9: Regenerate, lint, commit**
 
 ```bash
@@ -1062,7 +1144,7 @@ cd $W && git add src/grant_lab/web/api/profiles.py tests/test_api_profile_handov
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
 
-Backend delta for this task: **+13** (9 new tests, and 4 new cases from the two pins:
+Backend delta for this task: **+14** (10 new tests, and 4 new cases from the two pins:
 `test_pinned_function_still_exists` and `test_pinned_delegate_still_delegates` are parametrized over the
 pin sets).
 
@@ -1120,7 +1202,7 @@ def test_the_recipient_sees_the_offer_on_their_profiles_list(pg_session_factory,
     assert client_for(cat).get("/api/profiles").json()["incoming_offers"] == []
     assert client_for(owner).get("/api/profiles").json()["incoming_offers"] == []
 
-    client_for(owner).delete(OFFER.format(pid))
+    client_for(owner).delete(OFFER.format(pid), params={"offer_id": offer_id})
     assert client_for(bob).get("/api/profiles").json()["incoming_offers"] == []
 
 
@@ -1308,7 +1390,7 @@ def test_a_closed_offer_cannot_be_answered(pg_session_factory, client_for):
     pid = _profile(sf, owner)
 
     withdrawn = _offer(sf, client_for, owner, pid, "bob@umu.se")
-    client_for(owner).delete(OFFER.format(pid))
+    client_for(owner).delete(OFFER.format(pid), params={"offer_id": withdrawn})
     declined = _offer(sf, client_for, owner, pid, "bob@umu.se")
     client_for(bob).post(DECLINE.format(declined))
     accepted = _offer(sf, client_for, owner, pid, "bob@umu.se")
@@ -1383,7 +1465,7 @@ def test_an_offer_into_a_name_collision_tells_the_sender_nothing(
 
     sender = client(a_id)
     to_c = sender.post(f"/api/profiles/{pid}/offer", json={"email": c.email})
-    sender.delete(f"/api/profiles/{pid}/offer")
+    sender.delete(f"/api/profiles/{pid}/offer", params={"offer_id": to_c.json()["id"]})
     to_b = sender.post(f"/api/profiles/{pid}/offer", json={"email": b.email})
     assert (to_c.status_code, to_b.status_code) == (200, 200), (to_c.text, to_b.text)
     assert to_c.json().keys() == to_b.json().keys()
@@ -1462,7 +1544,10 @@ def test_an_accept_and_a_withdraw_do_not_both_succeed(
     owner_client, b_client = _client_for(app, oid), _client_for(app, bid)
     alive, errors = _run_two([
         lambda: codes.__setitem__(
-            "withdraw", owner_client.delete(f"/api/profiles/{pid}/offer").status_code
+            "withdraw",
+            owner_client.delete(
+                f"/api/profiles/{pid}/offer", params={"offer_id": offer_id}
+            ).status_code,
         ),
         lambda: codes.__setitem__(
             "accept", b_client.post(f"/api/profile-offers/{offer_id}/accept").status_code
@@ -1535,11 +1620,52 @@ Replace `test_an_edit_in_flight_holds_the_row_so_a_transfer_waits_for_it` with t
 ```
 
 4. `tt = threading.Thread(target=accept, daemon=True)`.
-5. Rename `transfer_waited_on_lock` to `accept_waited_on_lock`. Change the failure message to
+5. Change the `finished_while_edit_paused` failure message to
    `"the accept committed while an authorized edit was still in flight; " f"the edit then wrote after
    its author lost access: {results}"`.
 6. Final asserts: `assert results == {"edit": 200, "accept": 200}` and
    `assert (row.created_by, row.description) == (bid, "written while owner")`.
+7. **Check WHICH statement waits, not only that one does** (outside review 2026-12-07). The old check
+   counted any backend waiting on a lock. Without `FOR UPDATE` in `_open_offer_for_recipient`, the
+   accept still waits behind the paused edit, but on its later `UPDATE profiles SET created_by`, after
+   it has already decided on an unlocked read. The reviewer confirmed that wait in PostgreSQL, so the
+   old check passes for Mutation C. Replace the line `transfer_waited_on_lock = False` and everything
+   after it up to (not including) `finally:` with:
+
+```python
+    waiting_query = None
+    deadline = time.monotonic() + JOIN_TIMEOUT
+    try:
+        while time.monotonic() < deadline and not accept_done.is_set():
+            with pg_session_factory() as s:
+                waiting_query = s.execute(
+                    text(
+                        "SELECT query FROM pg_stat_activity "
+                        "WHERE datname = current_database() AND wait_event_type = 'Lock' "
+                        "LIMIT 1"
+                    )
+                ).scalar_one_or_none()
+            if waiting_query is not None:
+                break
+            time.sleep(0.05)
+        finished_while_edit_paused = accept_done.is_set()
+```
+
+   and replace `assert transfer_waited_on_lock` with:
+
+```python
+    assert waiting_query is not None, "the accept never waited on a lock"
+    # The wait must be on the accept's locking READ of the profile row.
+    # Without FOR UPDATE the accept still waits, but on its UPDATE of
+    # created_by, after it has already authorized against an unlocked read.
+    q = " ".join(waiting_query.split()).upper()
+    assert q.startswith("SELECT") and "FOR UPDATE" in q, (
+        f"the accept waited on its write, not on the locking read: {waiting_query!r}"
+    )
+```
+
+   The paused edit sits idle inside its transaction (its `wait_event_type` is `Client`, not `Lock`),
+   so the one backend waiting on a lock is the accept.
 
 - [ ] **Step 4: Run the new and rewritten tests to see them fail**
 
@@ -1870,7 +1996,8 @@ cd $W && PYTHONDONTWRITEBYTECODE=1 uv run pytest tests/test_api_profile_transfer
 cd $W && cp /tmp/s3-profiles.bak src/grant_lab/web/api/profiles.py && cmp /tmp/s3-profiles.bak src/grant_lab/web/api/profiles.py && echo RESTORED
 ```
 
-Expected: `exit=1` ("the accept committed while an authorized edit was still in flight"), then `RESTORED`.
+Expected: `exit=1` ("the accept waited on its write, not on the locking read"), then `RESTORED`.
+Before the 2026-12-07 review this mutant PASSED: the old check accepted any lock wait.
 
 Mutation D, a closed offer accepted anyway: in `_open_offer_for_recipient`, change
 `if offer.status != "open" or p.is_active is False:` to `if p.is_active is False:`.
@@ -1897,17 +2024,223 @@ backstop doing its job, not a hollow test. Then run the inverse: keep `if False:
 
 - [ ] **Step 12: Regenerate, lint, commit**
 
+The `git rm` in Step 7 already staged the deleted file. Do not name it to `git add`: Git answers
+`fatal: pathspec … did not match any files` and exits 128.
+
 ```bash
 cd $W && uv run python scripts/gen_architecture.py && git diff --stat docs/ARCHITECTURE.md
 cd $W && uv run ruff format src/grant_lab/web/api/profiles.py tests/test_api_profile_handover.py tests/test_api_profile_name_privacy.py tests/test_api_profile_transfer_concurrency.py tests/architecture/test_profile_access_single_source.py tests/architecture/test_route_surface.py && uv run ruff check src tests && uv run mypy
-cd $W && git add -A src/grant_lab/web/api/profiles.py tests/test_api_profile_handover.py tests/test_api_profile_name_privacy.py tests/test_api_profile_transfer_concurrency.py tests/test_api_profile_transfer.py tests/architecture/test_profile_access_single_source.py tests/architecture/test_route_surface.py tests/architecture/app_routes.txt docs/ARCHITECTURE.md && git commit -m "feat(handover): the recipient accepts or declines an offer; the one-step PUT /owner transfer is removed
+cd $W && git add -A src/grant_lab/web/api/profiles.py tests/test_api_profile_handover.py tests/test_api_profile_name_privacy.py tests/test_api_profile_transfer_concurrency.py tests/architecture/test_profile_access_single_source.py tests/architecture/test_route_surface.py tests/architecture/app_routes.txt docs/ARCHITECTURE.md && git commit -m "feat(handover): the recipient accepts or declines an offer; the one-step PUT /owner transfer is removed
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
 
-Backend delta for this task: **−5** (+12 new handover tests, −15 deleted with
+Backend delta for this task: **−6** (+12 new handover tests, −16 deleted with
 `test_api_profile_transfer.py`, −2 gate cases for the removed pin; gate 11 and the three races are
-rewritten one-for-one).
+rewritten one-for-one). The 16 is measured, not read off the file:
+`uv run pytest --collect-only -q tests/test_api_profile_transfer.py` printed `16 tests collected` at
+`3aadabd1`.
+
+---
+
+### Task 3b: A profile can be renamed, so a recipient can clear a name clash
+
+Outside review 2026-12-07: Accept tells a recipient with a name clash to "Rename yours, then accept", but
+`PUT /api/profiles/{id}` has no name field, so nothing could rename a profile. This task adds the backend
+half; Task 6 adds the box on the Edit page.
+
+**Files:**
+- Modify: `src/grant_lab/web/api/profiles.py` (`ProfileUpdateIn`, `update_profile`)
+- Modify: `tests/test_api_profile_handover.py` (append)
+- Modify: `docs/ARCHITECTURE.md` (regenerated, if it changes)
+
+**Interfaces:**
+- Consumes: Task 3's accept route.
+- Produces: `ProfileUpdateIn.name: str | None = None`. `None`, or the key left out, keeps the name, so
+  every existing caller and test means what it meant. The name is stripped. Empty or over 200 characters
+  is a 400 `"name must be 1 to 200 characters"`. A name the profile's OWNER already uses on another active
+  profile is a 409 `"profile name already exists"` (the same words as create).
+
+- [ ] **Step 1: Write the failing tests**
+
+Append to `tests/test_api_profile_handover.py`:
+
+```python
+# --------------------------------------------------------------------------
+# Renaming: the way out of a name clash at Accept (outside review 2026-12-07).
+# --------------------------------------------------------------------------
+
+
+def _rename(client, pid: int, name):
+    """PUT the profile with a name and its level. The route replaces every
+    field it is sent; the rest take its empty defaults, which is what these
+    bare test profiles already hold. `name=None` leaves the key out."""
+    body = {"level": "group"} if name is None else {"level": "group", "name": name}
+    return client.put(f"/api/profiles/{pid}", json=body)
+
+
+def _name(sf, pid: int) -> str:
+    with sf() as s:
+        return s.get(Profile, pid).name
+
+
+def test_the_owner_renames_and_a_missing_name_keeps_it(pg_session_factory, client_for):
+    sf = pg_session_factory
+    owner = _user(sf, "owner@umu.se")
+    pid = _profile(sf, owner, name="Old name")
+
+    r = _rename(client_for(owner), pid, "  New name  ")
+    assert r.status_code == 200, r.text
+    assert _name(sf, pid) == "New name"
+
+    assert _rename(client_for(owner), pid, None).status_code == 200
+    assert _name(sf, pid) == "New name"
+
+
+def test_a_rename_onto_another_active_name_of_the_owner_is_409(pg_session_factory, client_for):
+    sf = pg_session_factory
+    owner = _user(sf, "owner@umu.se")
+    other = _user(sf, "other@umu.se")
+    _profile(sf, owner, name="Taken")
+    pid = _profile(sf, owner, name="Mine")
+    _profile(sf, other, name="Someone else's")
+
+    r = _rename(client_for(owner), pid, "Taken")
+    assert r.status_code == 409, r.text
+    assert r.json()["error"]["message"] == "profile name already exists"
+    assert _name(sf, pid) == "Mine"
+
+    # Names are unique per OWNER (migration 0076), so another user's name is free.
+    assert _rename(client_for(owner), pid, "Someone else's").status_code == 200
+
+
+def test_a_blank_or_too_long_name_is_400(pg_session_factory, client_for):
+    sf = pg_session_factory
+    owner = _user(sf, "owner@umu.se")
+    pid = _profile(sf, owner, name="Mine")
+
+    for bad in ("   ", "x" * 201):
+        r = _rename(client_for(owner), pid, bad)
+        assert r.status_code == 400, r.text
+        assert r.json()["error"]["message"] == "name must be 1 to 200 characters"
+    assert _name(sf, pid) == "Mine"
+
+
+def test_after_a_name_clash_the_recipient_renames_theirs_and_accepts_the_same_offer(
+    pg_session_factory, client_for
+):
+    sf = pg_session_factory
+    ana = _user(sf, "ana@umu.se")
+    bob = _user(sf, "bob@umu.se")
+    offered = _profile(sf, ana, name="Shared name")
+    bobs_own = _profile(sf, bob, name="Shared name")
+    offer_id = _offer(sf, client_for, ana, offered, "bob@umu.se")
+
+    refused = client_for(bob).post(ACCEPT.format(offer_id))
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["error"]["message"] == (
+        "You already own a profile with this name. Rename yours, then accept."
+    )
+
+    assert _rename(client_for(bob), bobs_own, "Shared name (mine)").status_code == 200
+    r = client_for(bob).post(ACCEPT.format(offer_id))
+    assert r.status_code == 200, r.text
+    with sf() as s:
+        assert s.get(Profile, offered).created_by == bob
+        assert s.get(ProfileHandoverOffer, offer_id).status == "accepted"
+    assert _name(sf, bobs_own) == "Shared name (mine)"
+```
+
+A rename changes the rank fingerprint, so these PUTs schedule `post_edit.refresh_and_backfill_in_background`
+with `refresh_embedding=False` (the name is not in the embedding text). That only queues ranking jobs in
+the database; it makes no Ollama or Anthropic call.
+
+- [ ] **Step 2: Run them to see them fail**
+
+```bash
+cd $W && uv run pytest tests/test_api_profile_handover.py -q -k "rename or missing_name or too_long" 2>&1 | tail -3
+```
+
+Expected: 4 failed (the route ignores `name` today: nothing is renamed, nothing is refused).
+
+- [ ] **Step 3: Add the name to the edit route**
+
+In `src/grant_lab/web/api/profiles.py`:
+
+1. In `class ProfileUpdateIn(StructuredFieldsIn):`, add as the first field:
+
+```python
+    # Optional, so every existing caller keeps its meaning: None (or the key
+    # left out) keeps the name. Added so a recipient told "Rename yours, then
+    # accept" has a way to rename (outside review 2026-12-07).
+    name: str | None = None
+```
+
+2. In `update_profile`, directly after the `unknown currency` refusal, add:
+
+```python
+    new_name = None if body.name is None else body.name.strip()
+    if new_name is not None and not 1 <= len(new_name) <= 200:
+        raise HTTPException(status_code=400, detail="name must be 1 to 200 characters")
+```
+
+3. Directly after `p.description = body.description`, add:
+
+```python
+        if new_name is not None:
+            p.name = new_name
+```
+
+   It must stay between `old_rank_fp = rank_fingerprint(p)` and `new_rank_fp = rank_fingerprint(p)`: the
+   name is a rank input, so a rename schedules re-rating like any other ranked-field edit.
+
+4. Replace the `session.commit()` at the end of the `with sf() as session:` block (the one directly above
+   the comment `# Schedule on the RANK fingerprint, not on \`body.description\`.`) with:
+
+```python
+        try:
+            session.commit()
+        except IntegrityError as e:
+            # uq_profiles_active_owner_name: the OWNER already has another
+            # active profile with this name. The same words as create's 409.
+            raise HTTPException(status_code=409, detail="profile name already exists") from e
+```
+
+- [ ] **Step 4: Run the tests**
+
+```bash
+cd $W && uv run pytest tests/test_api_profile_handover.py tests/test_api_profile_detail.py tests/test_api_profile_transfer_concurrency.py tests/architecture -q 2>&1 | tail -3
+```
+
+Expected: all pass.
+
+- [ ] **Step 5: Mutation check — a clash must be a 409, not a crash**
+
+```bash
+cd $W && cp src/grant_lab/web/api/profiles.py /tmp/s3-profiles.bak
+```
+
+In `update_profile`, put back the bare `session.commit()` (delete the `try:`, the `except IntegrityError`
+line and its `raise`, and dedent `session.commit()`).
+
+```bash
+cd $W && PYTHONDONTWRITEBYTECODE=1 uv run pytest tests/test_api_profile_handover.py -q -p no:cacheprovider -k "another_active_name" > /tmp/s3-m6b.log 2>&1; echo "exit=$?"; tail -3 /tmp/s3-m6b.log
+cd $W && cp /tmp/s3-profiles.bak src/grant_lab/web/api/profiles.py && cmp /tmp/s3-profiles.bak src/grant_lab/web/api/profiles.py && echo RESTORED
+```
+
+Expected: `exit=1` (the IntegrityError escapes as a 500), then `RESTORED`.
+
+- [ ] **Step 6: Regenerate, lint, commit**
+
+```bash
+cd $W && uv run python scripts/gen_architecture.py && git diff --stat docs/ARCHITECTURE.md
+cd $W && uv run ruff format src/grant_lab/web/api/profiles.py tests/test_api_profile_handover.py && uv run ruff check src tests && uv run mypy
+cd $W && git add src/grant_lab/web/api/profiles.py tests/test_api_profile_handover.py docs/ARCHITECTURE.md && git commit -m "feat(profiles): a profile can be renamed, so a recipient can clear a name clash and accept
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
+```
+
+Backend delta for this task: **+4**.
 
 ---
 
@@ -2328,15 +2661,18 @@ Backend delta for this task: **+5**.
 - Create: `frontend/src/routes/ProfileHandoverCard.tsx`, `frontend/src/routes/ProfileHandoverCard.test.tsx`
 - Delete: `frontend/src/routes/ProfileTransferCard.tsx`, `frontend/src/routes/ProfileTransferCard.test.tsx`
 - Create: `frontend/src/routes/IncomingOfferCard.tsx`, `frontend/src/routes/IncomingOfferCard.test.tsx`
-- Modify: `frontend/src/routes/ProfileDetail.tsx`, `frontend/src/routes/ProfilesList.tsx`,
-  `frontend/src/routes/ProfilesList.test.tsx`
+- Modify: `frontend/src/routes/ProfileDetail.tsx`, `frontend/src/routes/ProfileDetail.test.tsx`,
+  `frontend/src/routes/ProfilesList.tsx`, `frontend/src/routes/ProfilesList.test.tsx`
 - Modify: `frontend/src/routes/BoardsList.test.tsx` (one comment)
 
 **Interfaces:**
 - Consumes: the routes and schemas from Tasks 2–4.
 - Produces: hooks `useOfferProfile(id)`, `useWithdrawProfileOffer(id)`, `useAcceptProfileOffer()`,
   `useDeclineProfileOffer()`; types `ProfileOffer`, `IncomingOffer`, `ProfileOfferBody`; components
-  `ProfileHandoverCard({profileId, outgoingLostRead, offer})` and `IncomingOfferCard({offer})`.
+  `ProfileHandoverCard({profileId, outgoingLostRead, offer})` and
+  `IncomingOfferCard({offer, busy, acceptError, declineFailed, onAccept, onDecline})`. The incoming card
+  only shows and reports clicks; `ProfilesList` owns Accept, Decline and the navigation after Accept.
+  `useWithdrawProfileOffer(id).mutate(offerId)` takes the id of the offer the card shows.
 
 - [ ] **Step 1: Regenerate the API types**
 
@@ -2346,8 +2682,9 @@ cd $W && . "$HOME/.nvm/nvm.sh" && nvm use 22 >/dev/null && EMBEDDING_MODEL=bge-m
 
 Expected: `schema.gen.ts` gains `/api/profiles/{profile_id}/offer` (post, delete),
 `/api/profile-offers/{offer_id}/accept`, `…/decline`, the schemas `ProfileOfferIn`, `ProfileOfferOut`,
-`IncomingOfferOut`, `OfferAcceptOut`, `OfferDeclineOut`, the fields `ProfileDetailOut.offer`,
-`ProfilesListOut.incoming_offers` and `ProfileCreateIn.fill`, and loses `/api/profiles/{profile_id}/owner`,
+`IncomingOfferOut`, `OfferAcceptOut`, `OfferDeclineOut`, the fields `ProfileOfferOut.id`,
+`ProfileDetailOut.offer`, `ProfilesListOut.incoming_offers`, `ProfileCreateIn.fill` and
+`ProfileUpdateIn.name`, the required `offer_id` query parameter on the DELETE, and loses `/api/profiles/{profile_id}/owner`,
 `ProfileTransferIn` and `ProfileTransferOut`.
 
 - [ ] **Step 2: Replace the transfer hook with the offer hooks**
@@ -2382,14 +2719,15 @@ export function useOfferProfile(id: number) {
   });
 }
 
-/** DELETE /api/profiles/{id}/offer. */
+/** DELETE /api/profiles/{id}/offer?offer_id=…. Takes the id of the offer the
+ *  card SHOWS, so a stale tab cannot take back a newer offer. */
 export function useWithdrawProfileOffer(id: number) {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: async () =>
+    mutationFn: async (offerId: number) =>
       unwrap(
         await api.DELETE("/api/profiles/{profile_id}/offer", {
-          params: { path: { profile_id: id } },
+          params: { path: { profile_id: id }, query: { offer_id: offerId } },
         }),
       ),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["profile", id] }),
@@ -2399,7 +2737,12 @@ export function useWithdrawProfileOffer(id: number) {
 /** POST /api/profile-offers/{offer_id}/accept. Ownership moves, so every
  *  cache that names the caller's profiles goes stale: the list (and its
  *  incoming offers), the profile itself, the dashboard's Profile facet
- *  (built from ["calls"]) and the digest's subscription list. */
+ *  (built from ["calls"]) and the digest's subscription list.
+ *
+ *  Navigate after an accept from the PAGE that calls this (ProfilesList),
+ *  never from a per-call onSuccess inside the offer's card: the awaited
+ *  refetch below removes that card, and TanStack Query skips a per-call
+ *  onSuccess once its component has unmounted (outside review 2026-12-07). */
 export function useAcceptProfileOffer() {
   const qc = useQueryClient();
   return useMutation({
@@ -2462,7 +2805,7 @@ block, replace the two tests `"a transfer that loses read leaves the profiles LI
 
   it("an offer leaves the profile detail stale, so the Ownership card shows it", async () => {
     vi.spyOn(clientMod.api, "POST").mockResolvedValue({
-      data: { status: "open", to_email: "g@umu.se", created_at: "2026-12-07T10:00:00Z" },
+      data: { id: 21, status: "open", to_email: "g@umu.se", created_at: "2026-12-07T10:00:00Z" },
       error: undefined,
     } as never);
     const qc = new QueryClient();
@@ -2498,7 +2841,12 @@ afterEach(() => {
 
 const OFFER_PATH = "/api/profiles/{profile_id}/offer";
 const PARAMS = { params: { path: { profile_id: 5 } } };
-const OPEN: ProfileOffer = { status: "open", to_email: "bob@umu.se", created_at: "2026-12-07T10:00:00Z" };
+const OPEN: ProfileOffer = {
+  id: 21,
+  status: "open",
+  to_email: "bob@umu.se",
+  created_at: "2026-12-07T10:00:00Z",
+};
 
 function renderCard({
   outgoingLostRead = false,
@@ -2545,7 +2893,12 @@ it("shows an open offer instead of the form, and withdraws it", async () => {
   expect(screen.getByText(/offered to bob@umu\.se/i)).toBeInTheDocument();
   expect(screen.queryByRole("button", { name: /send offer/i })).toBeNull();
   await userEvent.click(screen.getByRole("button", { name: /withdraw offer/i }));
-  await waitFor(() => expect(del).toHaveBeenCalledWith(OFFER_PATH, PARAMS));
+  // The DELETE names the offer shown, not just the profile.
+  await waitFor(() =>
+    expect(del).toHaveBeenCalledWith(OFFER_PATH, {
+      params: { path: { profile_id: 5 }, query: { offer_id: 21 } },
+    }),
+  );
 });
 
 it("tells the sender the last offer was declined, and offers the form again", () => {
@@ -2576,15 +2929,14 @@ it("names an already-open offer, and stays generic for every other refusal", asy
 });
 ```
 
-Create `frontend/src/routes/IncomingOfferCard.test.tsx`:
+Create `frontend/src/routes/IncomingOfferCard.test.tsx`. The card only shows an offer and reports
+clicks; ProfilesList owns the two mutations and the navigation (Step 6 says why):
 
 ```tsx
-import { screen, waitFor } from "@testing-library/react";
+import { screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { useLocation } from "react-router-dom";
 import { afterEach, expect, it, vi } from "vitest";
 
-import * as clientMod from "../api/client";
 import type { IncomingOffer } from "../api/profiles";
 import { renderWithProviders } from "../test-utils";
 import { IncomingOfferCard } from "./IncomingOfferCard";
@@ -2592,10 +2944,6 @@ import { IncomingOfferCard } from "./IncomingOfferCard";
 afterEach(() => {
   vi.restoreAllMocks();
 });
-
-function LocationProbe() {
-  return <span data-testid="loc">{useLocation().pathname}</span>;
-}
 
 const OFFER: IncomingOffer = {
   id: 11,
@@ -2605,47 +2953,158 @@ const OFFER: IncomingOffer = {
   created_at: "2026-12-07T10:00:00Z",
 };
 
-function renderOffer() {
+function renderOffer(props: { busy?: boolean; acceptError?: string | null } = {}) {
+  const onAccept = vi.fn();
+  const onDecline = vi.fn();
+  renderWithProviders(
+    <IncomingOfferCard
+      offer={OFFER}
+      busy={props.busy ?? false}
+      acceptError={props.acceptError ?? null}
+      declineFailed={false}
+      onAccept={onAccept}
+      onDecline={onDecline}
+    />,
+  );
+  return { onAccept, onDecline };
+}
+
+it("names the sender and the profile, and reports each click", async () => {
+  const { onAccept, onDecline } = renderOffer();
+  expect(screen.getByText(/Ana wants to hand you the profile “Pathology AI”/)).toBeInTheDocument();
+  await userEvent.click(screen.getByRole("button", { name: "Accept" }));
+  await userEvent.click(screen.getByRole("button", { name: "Decline" }));
+  expect(onAccept).toHaveBeenCalledTimes(1);
+  expect(onDecline).toHaveBeenCalledTimes(1);
+});
+
+it("shows the refusal it is given, and disables both buttons while busy", () => {
+  renderOffer({
+    busy: true,
+    acceptError: "You already own a profile with this name. Rename yours, then accept.",
+  });
+  expect(screen.getByRole("alert")).toHaveTextContent(/rename yours, then accept/i);
+  expect(screen.getByRole("button", { name: "Accept" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Decline" })).toBeDisabled();
+});
+```
+
+In `frontend/src/routes/ProfilesList.test.tsx`, change the first import line to
+`import { screen, waitFor } from "@testing-library/react";`, and add below it:
+
+```tsx
+import userEvent from "@testing-library/user-event";
+import { Route, Routes, useLocation } from "react-router-dom";
+```
+
+Then add at the end of the file:
+
+```tsx
+const INCOMING = {
+  id: 11,
+  profile_id: 5,
+  profile_name: "Pathology AI",
+  from_name: "Ana",
+  created_at: "2026-12-07T10:00:00Z",
+};
+
+function LocationProbe() {
+  return <span data-testid="loc">{useLocation().pathname}</span>;
+}
+
+function renderListWithRoutes() {
   return renderWithProviders(
     <>
-      <IncomingOfferCard offer={OFFER} />
+      <Routes>
+        <Route path="/profiles" element={<ProfilesList />} />
+        <Route path="/profiles/:id" element={<span>profile page</span>} />
+      </Routes>
       <LocationProbe />
     </>,
     { route: "/profiles" },
   );
 }
 
-it("names the sender and the profile, and Accept opens the profile", async () => {
+it("shows offers for you above the list, even with no profiles yet", async () => {
+  vi.spyOn(clientMod.api, "GET").mockResolvedValue({
+    data: { profiles: [], incoming_offers: [INCOMING] },
+    error: undefined,
+  } as never);
+  renderWithProviders(<ProfilesList />);
+  expect(await screen.findByRole("heading", { level: 2, name: "Offers for you" })).toBeInTheDocument();
+  expect(screen.getByText(/Ana wants to hand you the profile/)).toBeInTheDocument();
+  expect(screen.getByRole("heading", { level: 2, name: "No profiles yet" })).toBeInTheDocument();
+});
+
+// Outside review 2026-12-07. The accept hook awaits a refetch of this list,
+// and the refetched list no longer holds the offer, so the offer's card
+// UNMOUNTS before the mutation settles. A navigate() in a per-call onSuccess
+// inside that card was skipped: the accept succeeded and the user stayed put.
+// The second GET below really drops the offer, so that design fails here.
+it("Accept opens the profile, though the refetch removes the offer's card", async () => {
+  const get = vi.spyOn(clientMod.api, "GET");
+  get.mockResolvedValueOnce({
+    data: { profiles: [], incoming_offers: [INCOMING] },
+    error: undefined,
+  } as never);
+  get.mockResolvedValue({
+    data: {
+      profiles: [
+        {
+          id: 5,
+          name: "Pathology AI",
+          kind: "individual",
+          level: null,
+          areas_count: 0,
+          budget_currency: null,
+          description: "",
+          is_owner: true,
+          can_edit: true,
+        },
+      ],
+      incoming_offers: [],
+    },
+    error: undefined,
+  } as never);
   const post = vi.spyOn(clientMod.api, "POST").mockResolvedValue({
     data: { profile_id: 5, outgoing_lost_read: true, owner: { user_id: 2, name: "Me", email: "me@umu.se" } },
     error: undefined,
   } as never);
-  renderOffer();
-  expect(screen.getByText(/Ana wants to hand you the profile “Pathology AI”/)).toBeInTheDocument();
-  await userEvent.click(screen.getByRole("button", { name: "Accept" }));
+  renderListWithRoutes();
+  await userEvent.click(await screen.findByRole("button", { name: "Accept" }));
   await waitFor(() =>
     expect(post).toHaveBeenCalledWith("/api/profile-offers/{offer_id}/accept", {
       params: { path: { offer_id: 11 } },
     }),
   );
   await waitFor(() => expect(screen.getByTestId("loc")).toHaveTextContent("/profiles/5"));
+  // The list really was refetched (the card really went away) before the page moved.
+  expect(get.mock.calls.length).toBeGreaterThanOrEqual(2);
 });
 
 it("Decline answers the offer and stays on the page", async () => {
+  vi.spyOn(clientMod.api, "GET").mockResolvedValue({
+    data: { profiles: [], incoming_offers: [INCOMING] },
+    error: undefined,
+  } as never);
   const post = vi
     .spyOn(clientMod.api, "POST")
     .mockResolvedValue({ data: { id: 11, status: "declined" }, error: undefined } as never);
-  renderOffer();
-  await userEvent.click(screen.getByRole("button", { name: "Decline" }));
+  renderListWithRoutes();
+  await userEvent.click(await screen.findByRole("button", { name: "Decline" }));
   await waitFor(() =>
     expect(post).toHaveBeenCalledWith("/api/profile-offers/{offer_id}/decline", {
       params: { path: { offer_id: 11 } },
     }),
   );
-  expect(screen.getByTestId("loc")).toHaveTextContent("/profiles");
+  expect(screen.getByTestId("loc")).toHaveTextContent(/^\/profiles$/);
 });
 
-it("shows the server's reason when Accept is refused", async () => {
+it("shows the server's reason on the refused offer's card, and stays on the page", async () => {
+  vi.spyOn(clientMod.api, "GET").mockResolvedValue({
+    data: { profiles: [], incoming_offers: [INCOMING] },
+    error: undefined,
+  } as never);
   vi.spyOn(clientMod.api, "POST").mockResolvedValue({
     data: undefined,
     error: {
@@ -2656,30 +3115,10 @@ it("shows the server's reason when Accept is refused", async () => {
     },
     response: { status: 409, ok: false },
   } as never);
-  renderOffer();
-  await userEvent.click(screen.getByRole("button", { name: "Accept" }));
+  renderListWithRoutes();
+  await userEvent.click(await screen.findByRole("button", { name: "Accept" }));
   expect(await screen.findByRole("alert")).toHaveTextContent(/rename yours, then accept/i);
   expect(screen.getByTestId("loc")).toHaveTextContent(/^\/profiles$/);
-});
-```
-
-In `frontend/src/routes/ProfilesList.test.tsx`, add at the end:
-
-```tsx
-it("shows offers for you above the list, even with no profiles yet", async () => {
-  vi.spyOn(clientMod.api, "GET").mockResolvedValue({
-    data: {
-      profiles: [],
-      incoming_offers: [
-        { id: 11, profile_id: 5, profile_name: "Pathology AI", from_name: "Ana", created_at: "2026-12-07T10:00:00Z" },
-      ],
-    },
-    error: undefined,
-  } as never);
-  renderWithProviders(<ProfilesList />);
-  expect(await screen.findByRole("heading", { level: 2, name: "Offers for you" })).toBeInTheDocument();
-  expect(screen.getByText(/Ana wants to hand you the profile/)).toBeInTheDocument();
-  expect(screen.getByRole("heading", { level: 2, name: "No profiles yet" })).toBeInTheDocument();
 });
 ```
 
@@ -2689,8 +3128,8 @@ it("shows offers for you above the list, even with no profiles yet", async () =>
 cd $W && pnpm -C frontend exec vitest run ProfileHandoverCard IncomingOfferCard ProfilesList profiles.test 2>&1 | tail -8
 ```
 
-Expected: the two new files fail to import their components; the new ProfilesList test fails (no
-"Offers for you"). The two new hook tests pass already (the hooks exist since Step 2).
+Expected: the two new files fail to import their components; the four new ProfilesList tests fail (no
+"Offers for you", no Accept or Decline button). The two new hook tests pass already (the hooks exist since Step 2).
 
 - [ ] **Step 6: Write the two components**
 
@@ -2744,7 +3183,7 @@ export function ProfileHandoverCard({
           Offered to {offer.to_email}. Nothing changes until they accept: the profile stays yours.
         </Text>
         <Group gap="sm" align="center" mt="sm">
-          <Button variant="default" disabled={withdraw.isPending} onClick={() => withdraw.mutate()}>
+          <Button variant="default" disabled={withdraw.isPending} onClick={() => withdraw.mutate(offer.id)}>
             Withdraw offer
           </Button>
           {withdraw.isError && (
@@ -2827,50 +3266,53 @@ Create `frontend/src/routes/IncomingOfferCard.tsx`:
 
 ```tsx
 import { Button, Card, Group, Text } from "@mantine/core";
-import { useNavigate } from "react-router-dom";
 
-import { apiErrorMessage } from "../api/client";
-import {
-  useAcceptProfileOffer,
-  useDeclineProfileOffer,
-  type IncomingOffer,
-} from "../api/profiles";
+import type { IncomingOffer } from "../api/profiles";
 
-/** One open offer addressed to the caller, on their Profiles page. Accept
- *  makes them the owner and opens the profile; Decline changes nothing. A
- *  refused Accept shows the server's own sentence: the only refusal a
- *  recipient can fix is a name clash with one of their own profiles. */
-export function IncomingOfferCard({ offer }: { offer: IncomingOffer }) {
-  const accept = useAcceptProfileOffer();
-  const decline = useDeclineProfileOffer();
-  const navigate = useNavigate();
-  const busy = accept.isPending || decline.isPending;
-
+/** One open offer addressed to the caller, on their Profiles page.
+ *
+ *  It only SHOWS the offer and reports clicks. ProfilesList owns Accept,
+ *  Decline and the navigation after an accept, because this card does not
+ *  survive an accept: the accept hook awaits a refetch of the list, the
+ *  refetched list no longer holds this offer, and TanStack Query skips a
+ *  per-call onSuccess whose component has unmounted (outside review
+ *  2026-12-07). A refused Accept shows the server's own sentence: the only
+ *  refusal a recipient can fix is a name clash with one of their own
+ *  profiles, which they fix by renaming theirs. */
+export function IncomingOfferCard({
+  offer,
+  busy,
+  acceptError,
+  declineFailed,
+  onAccept,
+  onDecline,
+}: {
+  offer: IncomingOffer;
+  busy: boolean;
+  acceptError: string | null;
+  declineFailed: boolean;
+  onAccept: () => void;
+  onDecline: () => void;
+}) {
   return (
     <Card withBorder radius="md" p="md" bg="var(--app-sidebar)">
       <Text size="sm">
         {`${offer.from_name} wants to hand you the profile “${offer.profile_name}”. If you accept, you become its owner.`}
       </Text>
       <Group gap="sm" mt="sm">
-        <Button
-          size="xs"
-          disabled={busy}
-          onClick={() =>
-            accept.mutate(offer.id, { onSuccess: (out) => navigate(`/profiles/${out.profile_id}`) })
-          }
-        >
+        <Button size="xs" disabled={busy} onClick={onAccept}>
           Accept
         </Button>
-        <Button size="xs" variant="default" disabled={busy} onClick={() => decline.mutate(offer.id)}>
+        <Button size="xs" variant="default" disabled={busy} onClick={onDecline}>
           Decline
         </Button>
       </Group>
-      {accept.isError && (
+      {acceptError && (
         <Text role="alert" c="red" size="sm" mt="xs">
-          {apiErrorMessage(accept.error, "Couldn't accept this offer.")}
+          {acceptError}
         </Text>
       )}
-      {decline.isError && (
+      {declineFailed && (
         <Text role="alert" c="red" size="sm" mt="xs">
           Couldn't decline this offer. Reload the page and try again.
         </Text>
@@ -2892,10 +3334,26 @@ In `frontend/src/routes/ProfileDetail.tsx`, change the import
 
 In `frontend/src/routes/ProfilesList.tsx`:
 
-1. Add `import { IncomingOfferCard } from "./IncomingOfferCard";`.
-2. After `const profiles = data.profiles;` add
+1. Change the router import to `import { Link, useNavigate } from "react-router-dom";`, change
+   `import { useProfilesList } from "../api/profiles";` to
+   `import { useAcceptProfileOffer, useDeclineProfileOffer, useProfilesList } from "../api/profiles";`,
+   and add `import { apiErrorMessage } from "../api/client";` and
+   `import { IncomingOfferCard } from "./IncomingOfferCard";`.
+2. At the top of `ProfilesList()`, BEFORE `const { data, isLoading, isError } = useProfilesList();` (hooks
+   must run before the early returns), add:
+
+```tsx
+  // The page, not the offer's card, owns Accept and Decline: the card is gone
+  // by the time an accept settles (see IncomingOfferCard), while this page
+  // stays mounted as its list refetches.
+  const navigate = useNavigate();
+  const accept = useAcceptProfileOffer();
+  const decline = useDeclineProfileOffer();
+```
+
+3. After `const profiles = data.profiles;` add
    `const offers = data.incoming_offers ?? []; // older mocks and caches may lack it`.
-3. Directly after the closing `</Group>` of the page header (before `{profiles.length === 0 ? (`), add:
+4. Directly after the closing `</Group>` of the page header (before `{profiles.length === 0 ? (`), add:
 
 ```tsx
       {offers.length > 0 && (
@@ -2904,11 +3362,39 @@ In `frontend/src/routes/ProfilesList.tsx`:
             Offers for you
           </Title>
           {offers.map((o) => (
-            <IncomingOfferCard key={o.id} offer={o} />
+            <IncomingOfferCard
+              key={o.id}
+              offer={o}
+              busy={accept.isPending || decline.isPending}
+              acceptError={
+                accept.isError && accept.variables === o.id
+                  ? apiErrorMessage(accept.error, "Couldn't accept this offer.")
+                  : null
+              }
+              declineFailed={decline.isError && decline.variables === o.id}
+              onAccept={() =>
+                accept.mutate(o.id, {
+                  onSuccess: (out) => navigate(`/profiles/${out.profile_id}`),
+                })
+              }
+              onDecline={() => decline.mutate(o.id)}
+            />
           ))}
         </Stack>
       )}
 ```
+
+In `frontend/src/routes/ProfileDetail.test.tsx`, the two `outgoing_lost_read` tests look for the old
+card's heading and warning. Keep both tests and what they pin (the page forwards the payload's own
+`outgoing_lost_read`, never `can_edit`; the negative case is the one that tells the two apart). Change only
+the words they look for:
+
+- the test name `"passes outgoing_lost_read=true through to the transfer card"` becomes
+  `"passes outgoing_lost_read=true through to the handover card"`;
+- in both tests, `{ name: /transfer ownership/i }` becomes `{ name: /hand over this profile/i }`;
+- in both tests, `/you will lose access to this profile once it is transferred/i` becomes
+  `/if they accept, you will lose access to this profile/i`;
+- in the comment above them, "the transfer card" becomes "the handover card".
 
 In `frontend/src/routes/BoardsList.test.tsx`, the comment "Same reason as ProfileTransferCard" names a
 deleted file; change it to "Same reason as the profile Ownership card".
@@ -2938,27 +3424,44 @@ cd $W && cp /tmp/s3-card.bak frontend/src/routes/ProfileHandoverCard.tsx && cmp 
 
 Expected: `exit=1` ("shows an open offer instead of the form" fails), then `RESTORED`.
 
-- [ ] **Step 10: Commit**
+Second mutation, Accept that does not move the page: in `ProfilesList.tsx`, change
+`accept.mutate(o.id, {` … `})` to `accept.mutate(o.id)` (drop the options object).
 
 ```bash
-cd $W && git add -A frontend/src/api/schema.gen.ts frontend/src/api/profiles.ts frontend/src/api/profiles.test.tsx frontend/src/routes/ProfileHandoverCard.tsx frontend/src/routes/ProfileHandoverCard.test.tsx frontend/src/routes/ProfileTransferCard.tsx frontend/src/routes/ProfileTransferCard.test.tsx frontend/src/routes/IncomingOfferCard.tsx frontend/src/routes/IncomingOfferCard.test.tsx frontend/src/routes/ProfileDetail.tsx frontend/src/routes/ProfilesList.tsx frontend/src/routes/ProfilesList.test.tsx frontend/src/routes/BoardsList.test.tsx && git commit -m "feat(handover): the Ownership card sends and withdraws offers; the Profiles page shows offers for you
+cd $W && cp frontend/src/routes/ProfilesList.tsx /tmp/s3-list.bak
+cd $W && pnpm -C frontend exec vitest run ProfilesList > /tmp/s3-m8b.log 2>&1; echo "exit=$?"; tail -5 /tmp/s3-m8b.log
+cd $W && cp /tmp/s3-list.bak frontend/src/routes/ProfilesList.tsx && cmp /tmp/s3-list.bak frontend/src/routes/ProfilesList.tsx && echo RESTORED
+```
+
+(Make the edit between the first and second lines.) Expected: `exit=1` ("Accept opens the profile"
+fails), then `RESTORED`.
+
+- [ ] **Step 10: Commit**
+
+The `git rm` in Step 4 already staged the two deleted files. Do not name them to `git add`: Git answers
+`fatal: pathspec … did not match any files` and exits 128.
+
+```bash
+cd $W && git add frontend/src/api/schema.gen.ts frontend/src/api/profiles.ts frontend/src/api/profiles.test.tsx frontend/src/routes/ProfileHandoverCard.tsx frontend/src/routes/ProfileHandoverCard.test.tsx frontend/src/routes/IncomingOfferCard.tsx frontend/src/routes/IncomingOfferCard.test.tsx frontend/src/routes/ProfileDetail.tsx frontend/src/routes/ProfileDetail.test.tsx frontend/src/routes/ProfilesList.tsx frontend/src/routes/ProfilesList.test.tsx frontend/src/routes/BoardsList.test.tsx && git commit -m "feat(handover): the Ownership card sends and withdraws offers; the Profiles page shows offers for you
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
 
-Frontend delta for this task: **+1** (−9 deleted with `ProfileTransferCard.test.tsx`, +6 card, +3
-incoming offer, +1 list; the two hook tests are replaced one-for-one).
+Frontend delta for this task: **+3** (−9 deleted with `ProfileTransferCard.test.tsx`, +6 card, +2
+incoming offer, +4 list; the two hook tests are replaced one-for-one, and the two ProfileDetail tests
+are changed in place).
 
 ---
 
-### Task 6: The Create page asks how to fill the profile in
+### Task 6: The Create page asks how to fill the profile in; the Edit page can rename it
 
 **Files:**
 - Modify: `frontend/src/routes/ProfileNew.tsx`
 - Modify: `frontend/src/routes/ProfileNew.test.tsx`
+- Modify: `frontend/src/routes/ProfileEdit.tsx`, `frontend/src/routes/ProfileEdit.test.tsx` (Step 5b)
 
 **Interfaces:**
-- Consumes: `ProfileCreateBody.fill` (regenerated in Task 5).
+- Consumes: `ProfileCreateBody.fill` and `ProfileUpdateBody.name` (both regenerated in Task 5).
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -3091,15 +3594,88 @@ cd $W && cp /tmp/s3-new.bak frontend/src/routes/ProfileNew.tsx && cmp /tmp/s3-ne
 
 Expected: `exit=1`, then `RESTORED`.
 
+- [ ] **Step 5b: The Edit page can rename the profile**
+
+Append to `frontend/src/routes/ProfileEdit.test.tsx`:
+
+```tsx
+it("renames: the name box is pre-filled, and its value is sent with the rest", async () => {
+  const put = vi.spyOn(clientMod.api, "PUT").mockResolvedValue({ data: { id: 5 }, error: undefined } as never);
+  renderEdit();
+  const name = await screen.findByLabelText(/profile name/i);
+  expect(name).toHaveValue("Lab");
+  fireEvent.change(name, { target: { value: "Lab (old)" } });
+  fireEvent.click(screen.getByRole("button", { name: /save preferences/i }));
+  await waitFor(() =>
+    expect(put).toHaveBeenCalledWith(
+      "/api/profiles/{profile_id}",
+      expect.objectContaining({ body: expect.objectContaining({ name: "Lab (old)" }) }),
+    ),
+  );
+});
+
+it("shows the server's own words when a rename clashes", async () => {
+  vi.spyOn(clientMod.api, "PUT").mockResolvedValue({
+    data: undefined,
+    error: { error: { code: "conflict", message: "profile name already exists" } },
+    response: { status: 409, ok: false },
+  } as never);
+  renderEdit();
+  fireEvent.change(await screen.findByLabelText(/profile name/i), { target: { value: "Taken" } });
+  fireEvent.click(screen.getByRole("button", { name: /save preferences/i }));
+  // Exact text: the old display showed ApiError.message, which is "conflict: profile name already exists".
+  expect(await screen.findByText("profile name already exists")).toBeInTheDocument();
+});
+```
+
+Run `cd $W && pnpm -C frontend exec vitest run ProfileEdit.test 2>&1 | tail -5`. Expected: the two new tests
+fail (no "Profile name" box).
+
+Then in `frontend/src/routes/ProfileEdit.tsx`:
+
+1. Add `import { apiErrorMessage } from "../api/client";`.
+2. Directly above `const [level, setLevel] = useState(p.level ?? "");`, add
+   `const [name, setName] = useState(p.name);`.
+3. In `submit`, change `description, level, budget_min: budgetMin,` to
+   `name, description, level, budget_min: budgetMin,`.
+4. Directly above `<Textarea label="Description" rows={6}`, add:
+
+```tsx
+            <TextInput label="Profile name" maxLength={200} value={name}
+                       onChange={(e) => setName(e.currentTarget.value)} />
+```
+
+5. Change `{(update.error as Error | null)?.message ?? "Couldn't save."}` to
+   `{apiErrorMessage(update.error, "Couldn't save.")}`, so the reader sees the server's sentence, not
+   the machine code in front of it.
+
+Run `cd $W && pnpm -C frontend exec vitest run ProfileEdit 2>&1 | tail -5`. Expected: all pass, the two
+new tests included.
+
+Mutation check — the name must be sent:
+
+```bash
+cd $W && cp frontend/src/routes/ProfileEdit.tsx /tmp/s3-edit.bak
+```
+
+In `submit`, change `name, description, level,` back to `description, level,`.
+
+```bash
+cd $W && pnpm -C frontend exec vitest run ProfileEdit.test > /tmp/s3-m9b.log 2>&1; echo "exit=$?"; tail -5 /tmp/s3-m9b.log
+cd $W && cp /tmp/s3-edit.bak frontend/src/routes/ProfileEdit.tsx && cmp /tmp/s3-edit.bak frontend/src/routes/ProfileEdit.tsx && echo RESTORED
+```
+
+Expected: `exit=1` ("renames: the name box is pre-filled" fails), then `RESTORED`.
+
 - [ ] **Step 6: Commit**
 
 ```bash
-cd $W && git add frontend/src/routes/ProfileNew.tsx frontend/src/routes/ProfileNew.test.tsx && git commit -m "feat(profiles): the Create page offers 'I'll fill it in myself' beside drafting
+cd $W && git add frontend/src/routes/ProfileNew.tsx frontend/src/routes/ProfileNew.test.tsx frontend/src/routes/ProfileEdit.tsx frontend/src/routes/ProfileEdit.test.tsx && git commit -m "feat(profiles): the Create page offers 'I'll fill it in myself'; the Edit page can rename
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
 
-Frontend delta for this task: **+2**.
+Frontend delta for this task: **+4** (+2 ProfileNew, +2 ProfileEdit).
 
 ---
 
@@ -3113,8 +3689,9 @@ Frontend delta for this task: **+2**.
 cd $W && uv run pytest -n 16 --dist loadfile -q 2>&1 | tail -3 ; echo "exit=${PIPESTATUS[0]}"
 ```
 
-Expected: `exit=0`, `0 skipped`, `0 xfailed`, and the pass count = Task 0's count **+ 19** (Task 1: +6,
-Task 2: +13, Task 3: −5, Task 4: +5). The frontend count is Task 0's **+ 3** (Task 5: +1, Task 6: +2).
+Expected: `exit=0`, `0 skipped`, `0 xfailed`, and the pass count = Task 0's count **+ 23** (Task 1: +6,
+Task 2: +14, Task 3: −6, Task 3b: +4, Task 4: +5). The frontend count is Task 0's **+ 7** (Task 5: +3,
+Task 6: +4).
 If a delta differs, count with `uv run pytest --collect-only -q <files> | tail -1` and explain the
 difference; never adjust the number to fit.
 
@@ -3139,7 +3716,7 @@ names.
 - [ ] **Step 4: Hand back to the user**
 
 Report in plain words: what was built, the backend and frontend deltas, the mutation results by name
-(Task 1: 1, Task 2: 2, Task 3: 3 plus the inverse of E, Task 4: 1, Task 5: 1, Task 6: 1), and the
+(Task 1: 1, Task 2: 3, Task 3: 3 plus the inverse of E, Task 3b: 1, Task 4: 1, Task 5: 2, Task 6: 2), and the
 departures from the spec listed at the top of this plan. Say that the next live restart will run
 migration 0088 as well as 0086 and 0087. Do not merge, push or deploy. The branch is
 `feat/per-user-keys-s3` in `.worktrees/per-user-keys-s3`.
@@ -3156,6 +3733,7 @@ migration 0088 as well as 0086 and 0087. Do not merge, push or deploy. The branc
 | Recipient with no working key can still accept | 3 (no key check on Accept); the "matching will pause" sentence is slice 4 (departure 1) |
 | A rating in flight finishes on the old owner's key | slice 4 (no owner keys are used yet) |
 | Name clash checked at accept time and told to the recipient; sender sees only offered/accepted/declined/withdrawn | 3 (gate 11), 5 |
+| The recipient can rename theirs and then accept the same offer | 3b, 6 |
 | Old owner disabled while an offer waits: matching pauses | slice 4 (pre-flight) |
 | Contract test 3, ownership half: an offer moves nothing; Accept moves it; Decline and Withdraw change nothing | 2, 3 |
 | No key yet: create a profile by hand, no bootstrap job, editable at once | 4, 6 |
