@@ -674,7 +674,11 @@ def update_profile(
         old_embed_text = build_profile_text(p)
         old_rank_fp = rank_fingerprint(p)
         p.description = body.description
-        if new_name is not None:
+        # Write the name only when it really changes. The Edit page always sends
+        # `name`, and create stores names as typed, so a stored "Solo " comes
+        # back as "Solo ": assigning the stripped form would rename it, change
+        # rank_fingerprint (the name is hashed) and could clash with "Solo".
+        if new_name is not None and new_name != p.name.strip():
             p.name = new_name
         if p.kind == ProfileKind.ORGANIZATIONAL_UNIT.value:
             lv = (body.level or "").strip() or None

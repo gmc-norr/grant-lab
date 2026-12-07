@@ -127,10 +127,11 @@ def rank_fingerprint(profile) -> str:
         preserves the old vector across an embedder outage, so an unbounded
         deferral would strand the pair forever.
 
-    `name` and `kind` are insurance, not cost: they reach the LLM prompt at
-    ranking/prompt.py:218-219, but ProfileUpdateIn (web/api/profiles.py:453-480)
-    has 22 fields and neither is among them, and nothing assigns either after
-    profiles/create.py:68-75.
+    `name` and `kind` reach the LLM prompt at ranking/prompt.py:218-219. `kind`
+    is never assigned after profiles/create.py:68-75, so it is insurance. `name`
+    is not: a rename through PUT /api/profiles/{id} (ProfileUpdateIn.name)
+    changes this fingerprint and so re-rates the profile. A save that sends the
+    name unchanged writes nothing and leaves the fingerprint alone.
     """
     return _digest(
         {

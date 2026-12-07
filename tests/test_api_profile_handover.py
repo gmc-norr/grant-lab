@@ -73,6 +73,15 @@ def _profile(sf, owner_id: int, *, name: str = "P", visibility: str = "private")
         return p.id
 
 
+def _set_default(sf, pid: int, *user_ids: int) -> None:
+    """Point these users' default profile at `pid`, so a 'nothing moves' snapshot
+    has something in `defaults` that a stray clear would visibly remove."""
+    with sf() as s:
+        for uid in user_ids:
+            s.get(User, uid).default_profile_id = pid
+        s.commit()
+
+
 def _open_offer_id(sf, pid: int) -> int | None:
     with sf() as s:
         return s.scalar(
@@ -117,6 +126,7 @@ def test_an_offer_changes_nothing_about_the_profile(pg_session_factory, client_f
     owner = _user(sf, "owner@umu.se")
     bob = _user(sf, "bob@umu.se")
     pid = _profile(sf, owner)
+    _set_default(sf, pid, owner, bob)
     before = _state(sf, pid)
 
     r = client_for(owner).post(OFFER.format(pid), json={"email": "Bob@umu.se "})
@@ -227,6 +237,7 @@ def test_the_owner_or_an_admin_can_withdraw_and_the_recipient_cannot(
     admin = _user(sf, "admin@umu.se", admin=True)
     bob = _user(sf, "bob@umu.se")
     pid = _profile(sf, owner)
+    _set_default(sf, pid, owner, bob)
     before = _state(sf, pid)
 
     # The recipient cannot read a private profile they do not own yet: 404.
@@ -479,11 +490,12 @@ def test_only_the_recipient_can_answer_an_offer(pg_session_factory, client_for):
     """One 404 for 'no such offer' and 'not yours', so offer ids are not an oracle."""
     sf = pg_session_factory
     owner = _user(sf, "owner@umu.se")
-    _user(sf, "bob@umu.se")
+    bob = _user(sf, "bob@umu.se")
     stranger = _user(sf, "stranger@umu.se")
     admin = _user(sf, "admin@umu.se", admin=True)
     pid = _profile(sf, owner)
     offer_id = _offer(sf, client_for, owner, pid, "bob@umu.se")
+    _set_default(sf, pid, owner, bob)
     before = _state(sf, pid)
 
     answers = [
@@ -504,6 +516,7 @@ def test_decline_moves_nothing_and_the_sender_sees_declined(pg_session_factory, 
     bob = _user(sf, "bob@umu.se")
     pid = _profile(sf, owner)
     offer_id = _offer(sf, client_for, owner, pid, "bob@umu.se")
+    _set_default(sf, pid, owner, bob)
     before = _state(sf, pid)
 
     r = client_for(bob).post(DECLINE.format(offer_id))
@@ -635,3 +648,56 @@ def test_after_a_name_clash_the_recipient_renames_theirs_and_accepts_the_same_of
         assert s.get(Profile, offered).created_by == bob
         assert s.get(ProfileHandoverOffer, offer_id).status == "accepted"
     assert _name(sf, bobs_own) == "Shared name (mine)"
+
+
+# --------------------------------------------------------------------------
+# Final review F1: an UNCHANGED name on save must not rename, re-rate or clash.
+# The Edit page always sends `name`; create stores names as typed.
+# --------------------------------------------------------------------------
+
+_REFRESH = "grant_lab.web.api.profiles.post_edit.refresh_and_backfill_in_background"
+
+
+def test_an_unchanged_name_with_trailing_space_is_kept_and_schedules_nothing(
+    pg_session_factory, client_for
+):
+    from unittest.mock import patch
+
+    sf = pg_session_factory
+    owner = _user(sf, "owner@umu.se")
+    pid = _profile(sf, owner, name="Solo ")
+    with patch(_REFRESH):  # first PUT normalizes the other fields
+        assert _rename(client_for(owner), pid, "Solo ").status_code == 200
+    with patch(_REFRESH) as task:
+        r = _rename(client_for(owner), pid, "Solo ")
+    assert r.status_code == 200, r.text
+    assert _name(sf, pid) == "Solo "
+    assert not task.called, "an unchanged name re-rated the profile"
+
+
+def test_saving_the_trailing_space_twin_unchanged_is_not_a_clash(pg_session_factory, client_for):
+    from unittest.mock import patch
+
+    sf = pg_session_factory
+    owner = _user(sf, "owner@umu.se")
+    _profile(sf, owner, name="Pathology AI")
+    twin = _profile(sf, owner, name="Pathology AI ")
+    with patch(_REFRESH):
+        r = _rename(client_for(owner), twin, "Pathology AI ")
+    assert r.status_code == 200, r.text
+    assert _name(sf, twin) == "Pathology AI "
+
+
+def test_a_real_rename_schedules_the_refresh(pg_session_factory, client_for):
+    from unittest.mock import patch
+
+    sf = pg_session_factory
+    owner = _user(sf, "owner@umu.se")
+    pid = _profile(sf, owner, name="Old")
+    with patch(_REFRESH):
+        assert _rename(client_for(owner), pid, "Old").status_code == 200
+    with patch(_REFRESH) as task:
+        r = _rename(client_for(owner), pid, "New")
+    assert r.status_code == 200, r.text
+    assert _name(sf, pid) == "New"
+    assert task.called, "a real rename changes the fingerprint and must re-rate"
