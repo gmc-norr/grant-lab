@@ -24,7 +24,7 @@ from grant_lab.db.models import (
 )
 from grant_lab.embeddings.similarity import build_profile_text
 from grant_lab.profiles import post_edit
-from grant_lab.profiles.create import create_profile_with_bootstrap
+from grant_lab.profiles.create import create_profile_by_hand, create_profile_with_bootstrap
 from grant_lab.profiles.fields import FieldValidationError, parse_structured
 from grant_lab.profiles.fingerprint import rank_fingerprint
 from grant_lab.profiles.forms import (
@@ -480,6 +480,10 @@ class ProfileCreateIn(StructuredFieldsIn):
     names_affiliations: str = ""
     pasted_grants: str = ""
     mission_text: str = ""
+    # "draft": a bootstrap job drafts the description from publications and
+    # text, and the edit form is locked until it finishes. "by_hand": no job;
+    # `mission_text` becomes the description and the form is open at once.
+    fill: Literal["draft", "by_hand"] = "draft"
 
 
 class ProfileCreateOut(BaseModel):
@@ -490,6 +494,7 @@ class ProfileCreateOut(BaseModel):
 def create_profile(
     request: Request,
     body: ProfileCreateIn,
+    background: BackgroundTasks,
     user: User = Depends(get_current_user),  # noqa: B008
 ):
     if len(body.name) > 200:
@@ -498,6 +503,12 @@ def create_profile(
         raise HTTPException(status_code=413, detail="pasted grants too large (max 100 KB)")
     if len(body.mission_text) > 10_240:
         raise HTTPException(status_code=413, detail="mission text too large (max 10 KB)")
+    if body.fill == "by_hand" and (
+        body.orcids.strip() or body.names_affiliations.strip() or body.pasted_grants.strip()
+    ):
+        raise HTTPException(
+            status_code=400, detail="publications and past grants are only used when drafting"
+        )
     valid_kinds = {k.value for k in ProfileKind}
     kind = body.kind if body.kind in valid_kinds else ProfileKind.ORGANIZATIONAL_UNIT.value
     level_val: str | None = None
@@ -538,20 +549,43 @@ def create_profile(
     }
     try:
         with sf() as session:
-            profile = create_profile_with_bootstrap(
-                session=session,
-                owner_id=user.id,
-                name=body.name,
-                kind=kind,
-                level=level_val,
-                structured={**user_structured},
-                seed_payload=seed_payload,
-            )
+            if body.fill == "by_hand":
+                profile = create_profile_by_hand(
+                    session=session,
+                    owner_id=user.id,
+                    name=body.name,
+                    kind=kind,
+                    level=level_val,
+                    structured={**user_structured},
+                    description=body.mission_text.strip(),
+                )
+            else:
+                profile = create_profile_with_bootstrap(
+                    session=session,
+                    owner_id=user.id,
+                    name=body.name,
+                    kind=kind,
+                    level=level_val,
+                    structured={**user_structured},
+                    seed_payload=seed_payload,
+                )
             session.commit()
             session.refresh(profile)
             new_id = profile.id
+            has_description = bool((profile.description or "").strip())
     except IntegrityError as e:
         raise HTTPException(status_code=409, detail="profile name already exists") from e
+    # A drafted profile starts matching when its bootstrap job finishes
+    # (profiles/bootstrap_worker.py). A by-hand profile with a description
+    # starts now; one without starts on its first save in the edit form.
+    if body.fill == "by_hand" and has_description:
+        background.add_task(
+            post_edit.refresh_and_backfill_in_background,
+            session_factory=sf,
+            embed_client=request.app.state.embed_client,
+            profile_id=new_id,
+            refresh_embedding=True,
+        )
     return ProfileCreateOut(id=new_id)
 
 

@@ -51,7 +51,7 @@ def merge_bootstrap_into_profile(profile, draft: DraftProfile) -> None:
     profile.structured = current
 
 
-def create_profile_with_bootstrap(
+def _insert_profile(
     *,
     session,
     owner_id: int,
@@ -59,17 +59,15 @@ def create_profile_with_bootstrap(
     kind: str,
     level: str | None,
     structured: dict,
-    seed_payload: dict,
+    description: str,
 ) -> Profile:
-    """Atomic: insert the profile (empty description), enqueue its bootstrap
-    job, subscribe the creator, and seed their default profile if unset.
-    The CALLER commits, so any failure rolls all of it back (no orphan
-    profile)."""
+    """Insert the profile, subscribe its creator, and make it their default
+    profile if they have none. The CALLER commits."""
     p = Profile(
         name=name,
         kind=kind,
         level=level,
-        description="",
+        description=description,
         structured=structured,
         created_by=owner_id,
         # PRIVATE, explicitly — "profiles are personal" (decision 2026-09-04;
@@ -85,9 +83,60 @@ def create_profile_with_bootstrap(
     )
     session.add(p)
     session.flush()  # populate p.id
-    session.add(ProfileBootstrapJob(profile_id=p.id, status="queued", seed=seed_payload))
     session.add(Subscription(user_id=owner_id, profile_id=p.id, digest_enabled=True))
     u = session.get(User, owner_id)
     if u is not None and u.default_profile_id is None:
         u.default_profile_id = p.id
     return p
+
+
+def create_profile_with_bootstrap(
+    *,
+    session,
+    owner_id: int,
+    name: str,
+    kind: str,
+    level: str | None,
+    structured: dict,
+    seed_payload: dict,
+) -> Profile:
+    """Atomic: insert the profile (empty description), enqueue its bootstrap
+    job, subscribe the creator, and seed their default profile if unset.
+    The CALLER commits, so any failure rolls all of it back (no orphan
+    profile). The edit form stays locked while the job is queued or running."""
+    p = _insert_profile(
+        session=session,
+        owner_id=owner_id,
+        name=name,
+        kind=kind,
+        level=level,
+        structured=structured,
+        description="",
+    )
+    session.add(ProfileBootstrapJob(profile_id=p.id, status="queued", seed=seed_payload))
+    return p
+
+
+def create_profile_by_hand(
+    *,
+    session,
+    owner_id: int,
+    name: str,
+    kind: str,
+    level: str | None,
+    structured: dict,
+    description: str,
+) -> Profile:
+    """A profile the user fills in themselves: NO bootstrap job, so the edit
+    form is open at once and no model is asked to draft anything. This is the
+    path for a user with no Anthropic key (per-user keys spec, Part 3 "No key
+    yet"). The CALLER commits."""
+    return _insert_profile(
+        session=session,
+        owner_id=owner_id,
+        name=name,
+        kind=kind,
+        level=level,
+        structured=structured,
+        description=description,
+    )
