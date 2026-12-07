@@ -18,7 +18,7 @@ const OFFER: IncomingOffer = {
   created_at: "2026-12-07T10:00:00Z",
 };
 
-function renderOffer(props: { busy?: boolean; acceptError?: string | null } = {}) {
+function renderOffer(props: { busy?: boolean; acceptError?: string | null; declineFailed?: boolean } = {}) {
   const onAccept = vi.fn();
   const onDecline = vi.fn();
   renderWithProviders(
@@ -26,7 +26,7 @@ function renderOffer(props: { busy?: boolean; acceptError?: string | null } = {}
       offer={OFFER}
       busy={props.busy ?? false}
       acceptError={props.acceptError ?? null}
-      declineFailed={false}
+      declineFailed={props.declineFailed ?? false}
       onAccept={onAccept}
       onDecline={onDecline}
     />,
@@ -36,7 +36,7 @@ function renderOffer(props: { busy?: boolean; acceptError?: string | null } = {}
 
 it("names the sender and the profile, and reports each click", async () => {
   const { onAccept, onDecline } = renderOffer();
-  expect(screen.getByText(/Ana wants to hand you the profile “Pathology AI”/)).toBeInTheDocument();
+  expect(screen.getByText(/Ana wants to hand you the profile “Pathology AI”\. If you accept, you become its owner\./)).toBeInTheDocument();
   await userEvent.click(screen.getByRole("button", { name: "Accept" }));
   await userEvent.click(screen.getByRole("button", { name: "Decline" }));
   expect(onAccept).toHaveBeenCalledTimes(1);
@@ -51,4 +51,14 @@ it("shows the refusal it is given, and disables both buttons while busy", () => 
   expect(screen.getByRole("alert")).toHaveTextContent(/rename yours, then accept/i);
   expect(screen.getByRole("button", { name: "Accept" })).toBeDisabled();
   expect(screen.getByRole("button", { name: "Decline" })).toBeDisabled();
+});
+
+it("tells the recipient a failed decline, and shows no alert otherwise", () => {
+  renderOffer({ declineFailed: true });
+  expect(screen.getByRole("alert")).toHaveTextContent(/couldn't decline this offer/i);
+});
+
+it("shows no alert when nothing was refused", () => {
+  renderOffer();
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
 });

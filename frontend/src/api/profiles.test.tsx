@@ -8,6 +8,7 @@ import {
   useAcceptProfileOffer,
   useAddProfileViewer,
   useCreateProfile,
+  useDeclineProfileOffer,
   useOfferProfile,
   useProfile,
   useProfilesList,
@@ -15,6 +16,7 @@ import {
   useReplaceProfileViewers,
   useSetProfileVisibility,
   useUpdateProfile,
+  useWithdrawProfileOffer,
 } from "./profiles";
 
 afterEach(() => {
@@ -158,6 +160,42 @@ describe("a profile write marks every cache the next screen reads stale", () => 
     const { result } = renderHook(() => useOfferProfile(3), { wrapper: wrapper(qc) });
     await result.current.mutateAsync({ email: "g@umu.se", keep_read_access: false });
     expect(stale(qc, ["profile", 3])).toBe(true);
+  });
+
+  it("accepting an offer also leaves the accepted profile and the digest subscription list stale", async () => {
+    vi.spyOn(clientMod.api, "POST").mockResolvedValue({
+      data: { profile_id: 3, outgoing_lost_read: false, owner: { user_id: 8, name: "G", email: "g@umu.se" } },
+      error: undefined,
+    } as never);
+    const qc = new QueryClient();
+    qc.setQueryData(["profile", 3], { id: 3 });
+    qc.setQueryData(["me-settings"], { profiles: [] });
+    expect(stale(qc, ["profile", 3])).toBe(false);
+    expect(stale(qc, ["me-settings"])).toBe(false);
+    const { result } = renderHook(() => useAcceptProfileOffer(), { wrapper: wrapper(qc) });
+    await result.current.mutateAsync(11);
+    expect(stale(qc, ["profile", 3])).toBe(true);
+    expect(stale(qc, ["me-settings"])).toBe(true);
+  });
+
+  it("withdrawing an offer leaves the profile detail stale, so the card drops 'Offered to'", async () => {
+    vi.spyOn(clientMod.api, "DELETE").mockResolvedValue({ data: {}, error: undefined } as never);
+    const qc = new QueryClient();
+    qc.setQueryData(["profile", 3], { id: 3, offer: { id: 21 } });
+    expect(stale(qc, ["profile", 3])).toBe(false);
+    const { result } = renderHook(() => useWithdrawProfileOffer(3), { wrapper: wrapper(qc) });
+    await result.current.mutateAsync(21);
+    expect(stale(qc, ["profile", 3])).toBe(true);
+  });
+
+  it("declining an offer leaves the profiles list stale, so the offer leaves the page", async () => {
+    vi.spyOn(clientMod.api, "POST").mockResolvedValue({ data: {}, error: undefined } as never);
+    const qc = new QueryClient();
+    qc.setQueryData(["profiles"], { profiles: [], incoming_offers: [{ id: 11 }] });
+    expect(stale(qc, ["profiles"])).toBe(false);
+    const { result } = renderHook(() => useDeclineProfileOffer(), { wrapper: wrapper(qc) });
+    await result.current.mutateAsync(11);
+    expect(stale(qc, ["profiles"])).toBe(true);
   });
 
   it("creating a profile leaves /settings' digest subscription list stale", async () => {
