@@ -546,3 +546,92 @@ def test_the_detail_payload_says_whether_the_owner_would_lose_read(pg_session_fa
 
     assert client_for(owner).get(f"/api/profiles/{pid_owner}").json()["outgoing_lost_read"] is True
     assert client_for(admin).get(f"/api/profiles/{pid_admin}").json()["outgoing_lost_read"] is False
+
+
+# --------------------------------------------------------------------------
+# Renaming: the way out of a name clash at Accept (outside review 2026-12-07).
+# --------------------------------------------------------------------------
+
+
+def _rename(client, pid: int, name):
+    """PUT the profile with a name and its level. The route replaces every
+    field it is sent; the rest take its empty defaults, which is what these
+    bare test profiles already hold. `name=None` leaves the key out."""
+    body = {"level": "group"} if name is None else {"level": "group", "name": name}
+    return client.put(f"/api/profiles/{pid}", json=body)
+
+
+def _name(sf, pid: int) -> str:
+    with sf() as s:
+        return s.get(Profile, pid).name
+
+
+def _error_message(r) -> str:
+    return r.json()["error"]["message"]
+
+
+def test_the_owner_renames_and_a_missing_name_keeps_it(pg_session_factory, client_for):
+    sf = pg_session_factory
+    owner = _user(sf, "owner@umu.se")
+    pid = _profile(sf, owner, name="Old name")
+
+    r = _rename(client_for(owner), pid, "  New name  ")
+    assert r.status_code == 200, r.text
+    assert _name(sf, pid) == "New name"
+
+    assert _rename(client_for(owner), pid, None).status_code == 200
+    assert _name(sf, pid) == "New name"
+
+
+def test_a_rename_onto_another_active_name_of_the_owner_is_409(pg_session_factory, client_for):
+    sf = pg_session_factory
+    owner = _user(sf, "owner@umu.se")
+    other = _user(sf, "other@umu.se")
+    _profile(sf, owner, name="Taken")
+    pid = _profile(sf, owner, name="Mine")
+    _profile(sf, other, name="Someone else's")
+
+    r = _rename(client_for(owner), pid, "Taken")
+    assert r.status_code == 409, r.text
+    assert _error_message(r) == "profile name already exists"
+    assert _name(sf, pid) == "Mine"
+
+    # Names are unique per OWNER (migration 0076), so another user's name is free.
+    assert _rename(client_for(owner), pid, "Someone else's").status_code == 200
+
+
+def test_a_blank_or_too_long_name_is_400(pg_session_factory, client_for):
+    sf = pg_session_factory
+    owner = _user(sf, "owner@umu.se")
+    pid = _profile(sf, owner, name="Mine")
+
+    for bad in ("   ", "x" * 201):
+        r = _rename(client_for(owner), pid, bad)
+        assert r.status_code == 400, r.text
+        assert _error_message(r) == "name must be 1 to 200 characters"
+    assert _name(sf, pid) == "Mine"
+
+
+def test_after_a_name_clash_the_recipient_renames_theirs_and_accepts_the_same_offer(
+    pg_session_factory, client_for
+):
+    sf = pg_session_factory
+    ana = _user(sf, "ana@umu.se")
+    bob = _user(sf, "bob@umu.se")
+    offered = _profile(sf, ana, name="Shared name")
+    bobs_own = _profile(sf, bob, name="Shared name")
+    offer_id = _offer(sf, client_for, ana, offered, "bob@umu.se")
+
+    refused = client_for(bob).post(ACCEPT.format(offer_id))
+    assert refused.status_code == 409, refused.text
+    assert _error_message(refused) == (
+        "You already own a profile with this name. Rename yours, then accept."
+    )
+
+    assert _rename(client_for(bob), bobs_own, "Shared name (mine)").status_code == 200
+    r = client_for(bob).post(ACCEPT.format(offer_id))
+    assert r.status_code == 200, r.text
+    with sf() as s:
+        assert s.get(Profile, offered).created_by == bob
+        assert s.get(ProfileHandoverOffer, offer_id).status == "accepted"
+    assert _name(sf, bobs_own) == "Shared name (mine)"

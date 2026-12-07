@@ -556,6 +556,10 @@ def create_profile(
 
 
 class ProfileUpdateIn(StructuredFieldsIn):
+    # Optional, so every existing caller keeps its meaning: None (or the key
+    # left out) keeps the name. Added so a recipient told "Rename yours, then
+    # accept" has a way to rename (outside review 2026-12-07).
+    name: str | None = None
     description: str = ""
     budget_min: str = ""
     budget_max: str = ""
@@ -592,6 +596,9 @@ def update_profile(
     normalized_currency = (body.budget_currency or "").strip().upper()
     if normalized_currency not in ALLOWED_CURRENCIES:
         raise HTTPException(status_code=400, detail=f"unknown currency: {body.budget_currency!r}")
+    new_name = None if body.name is None else body.name.strip()
+    if new_name is not None and not 1 <= len(new_name) <= 200:
+        raise HTTPException(status_code=400, detail="name must be 1 to 200 characters")
 
     sf = request.app.state.session_factory
     embed_text_changed = False
@@ -633,6 +640,8 @@ def update_profile(
         old_embed_text = build_profile_text(p)
         old_rank_fp = rank_fingerprint(p)
         p.description = body.description
+        if new_name is not None:
+            p.name = new_name
         if p.kind == ProfileKind.ORGANIZATIONAL_UNIT.value:
             lv = (body.level or "").strip() or None
             if lv is not None and lv not in {x.value for x in ProfileLevel}:
@@ -658,7 +667,12 @@ def update_profile(
         embed_text_changed = old_embed_text.strip() != new_embed_text.strip()
         new_rank_fp = rank_fingerprint(p)
         rank_inputs_changed = old_rank_fp != new_rank_fp
-        session.commit()
+        try:
+            session.commit()
+        except IntegrityError as e:
+            # uq_profiles_active_owner_name: the OWNER already has another
+            # active profile with this name. The same words as create's 409.
+            raise HTTPException(status_code=409, detail="profile name already exists") from e
 
     # Schedule on the RANK fingerprint, not on `body.description`. The embed
     # inputs are a subset of the rank inputs, so this schedules a superset of
