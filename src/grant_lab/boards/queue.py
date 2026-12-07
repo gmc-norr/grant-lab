@@ -28,6 +28,7 @@ from sqlalchemy.orm import Session
 
 from grant_lab.db.models import Board, BoardItem, BoardSuppression, Call, CallRanking, Profile
 from grant_lab.db.projections import call_columns_no_response_renders
+from grant_lab.profiles.funders import switched_off_for
 from grant_lab.web.dashboard import _decision_predicate
 
 
@@ -90,6 +91,10 @@ def board_candidate_parts(session: Session, *, board: Board, min_score: int | No
         CallRanking.aggregate_score >= (board.min_score if min_score is None else min_score),
         Call.deadline.is_not(None),
         Call.deadline > func.now(),
+        # A funder the owner switched off for this profile never reaches the
+        # wall. Auto boards publish nightly with no human approval, so this
+        # cannot be left to the admin queue (per-user keys slice 2).
+        ~switched_off_for(board.profile_id),
     ]
     # Scope the ranking join to the BOARD'S OWN profile. A call ranked on
     # several profiles has a CallRanking row per profile; without this clause

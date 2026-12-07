@@ -124,3 +124,43 @@ def test_an_expired_call_is_excluded(pg_session_factory, profile_factory):
         selection = board_selection(s, board=board)
 
     assert selection == []
+
+
+def test_a_switched_off_funder_is_neither_queued_nor_auto_published(
+    pg_session_factory, profile_factory
+):
+    """Per-user keys slice 2: a funder the owner switched off must not reach the
+    corridor wall. Auto boards publish nightly with no human approval, so the
+    filter belongs in `board_candidate_parts`, which the admin queue, the
+    selection and the count all share."""
+    from grant_lab.boards.queue import board_queue
+    from grant_lab.profiles.funders import set_funder_included
+    from tests.freshness_helpers import ctx_for, make_call
+
+    profile_id, owner_id = profile_factory()
+    board_id = _make_board(
+        pg_session_factory, profile_id=profile_id, created_by=owner_id, slug="funder-off-board-slug"
+    )
+    vinnova_id = _ranked_call(
+        pg_session_factory, external_id="vin-1", profile_id=profile_id, score=90
+    )
+    with pg_session_factory() as s:
+        eu_id = make_call(s, source_slug="eu_portal", deadline=FUTURE).id
+        s.commit()
+    _rank(pg_session_factory, call_id=eu_id, profile_id=profile_id, score=80)
+
+    def _seen():
+        board = _board(pg_session_factory, board_id)
+        with pg_session_factory() as s:
+            selected = {row.call_id for row in board_selection(s, board=board)}
+            rows, waiting = board_queue(s, board=board, limit=50, offset=0)
+            return selected, {r.call.id for r in rows}, waiting, qualifying_count(s, board=board)
+
+    # Control: before the switch both funders qualify everywhere.
+    assert _seen() == ({vinnova_id, eu_id}, {vinnova_id, eu_id}, 2, 2)
+
+    with pg_session_factory() as s:
+        set_funder_included(s, profile_id=profile_id, slug="vinnova", included=False, ctx=ctx_for())
+        s.commit()
+
+    assert _seen() == ({eu_id}, {eu_id}, 1, 1)

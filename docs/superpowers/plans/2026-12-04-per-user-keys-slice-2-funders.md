@@ -61,10 +61,12 @@ at `8cbf4867`.
   `ruff format`. (The import-order error is only seen when `profiles/funders.py` does not exist yet;
   after Task 1 it does.)
 
+**Boards (added after the build, user's choice 2026-12-07):** `board_candidate_parts` skips a
+switched-off funder, so neither the admin queue nor a nightly auto-publish puts its calls on the wall.
+The plan first left boards out on the premise that they have an approval step; auto-publish boards do not.
+
 **Left out on purpose:** the "Funder" dropdown on the calls page still lists every source; choosing a
-switched-off one shows an empty inbox. Board candidate lists (`boards/queue.py`) still offer calls from a
-switched-off funder that already have a ranking; boards are a separate surface with their own approval
-step. The first-save cost estimate (slice 4) is what counts only switched-on funders.
+switched-off one shows an empty inbox. The first-save cost estimate (slice 4) is what counts only switched-on funders.
 
 ## Global Constraints
 
