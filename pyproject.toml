@@ -117,7 +117,17 @@ artifacts = ["src/grant_lab/web/spa/**/*"]
 # are still inside it. The fix itself is outside the week, so no waiver is
 # needed. Nothing in this project imports soupsieve; it arrives only as
 # types-lxml (dev group) -> beautifulsoup4 -> soupsieve.
-exclude-newer = "2026-11-11T00:00:00Z"
+#
+# 2026-12-08: bumped to 2026-12-01 (again 7 days back, from
+# `date -u -d '7 days ago' +%Y-%m-%dT00:00:00Z`) for one package, which had the
+# `audit` job's OSV step red on 30 advisories: filelock 4.2.2 (OSV's query API
+# lists 30 for 4.2.2 and 0 for 4.3.2, measured 2026-12-08). The 4.3 line was
+# first uploaded 2026-11-22, after the old instant, so the resolver could not
+# see it. Upgraded by name (`uv lock --upgrade-package filelock`), which took
+# 4.3.2 (uploaded 2026-11-27): the newest release older than the week; 4.3.3
+# (2026-12-04) is still inside it. Nothing in this project imports filelock; it
+# arrives only as pip-audit (dev group) -> cachecontrol[filecache] -> filelock.
+exclude-newer = "2026-12-01T00:00:00Z"
 # Wheels-preferred: refuse to build source distributions so no third-party
 # sdist build backend runs arbitrary code at install/resolve time (supply-chain
 # spec §3.2, Surface A). uv's global `no-build = true` would also block the
