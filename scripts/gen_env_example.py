@@ -41,7 +41,11 @@ DAY_ONE: dict[str, str | None] = {
     "LOG_LEVEL": None,
     "SESSION_MAX_AGE_SECONDS": None,
     "MAX_REQUEST_BODY_BYTES": None,
-    "TRUSTED_PROXY": None,
+    # TRUSTED_PROXY is deliberately NOT here. Uncommented it has to carry a
+    # value: `false` answers the question for the operator (wrongly behind a
+    # TLS proxy), and a blank is not a boolean, so a developer's plain-http
+    # copy would not start. Left commented, an https copy refuses to start
+    # with a message that says what to choose.
     "TRUSTED_PROXY_HOPS": None,
     "EMAIL_TRANSPORT": None,
     "RESEND_API_KEY": "",

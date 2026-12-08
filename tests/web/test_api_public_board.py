@@ -455,7 +455,16 @@ def test_deadline_local_date_matches_web_filters(
     # 23:30 UTC on New Year's Eve is 00:30 the NEXT day in Stockholm (UTC+1 in
     # winter) -- chosen so a naive UTC .date() call would disagree with the
     # shared helper, catching a hand-rolled second conversion.
-    deadline = datetime(2026, 12, 31, 23, 30, tzinfo=UTC)
+    #
+    # The year comes from the clock, and it is NEXT year's New Year's Eve: the
+    # board only lists a call whose deadline is still ahead (`Call.deadline >
+    # now()` on the database's clock), so a year written out here empties the
+    # list the moment it passes and `items[0]` raises IndexError. It said 2026
+    # until review 2026-11-23, which would have failed every run from
+    # 2027-01-01. Next year's is always 12 to 24 months away, so there is no
+    # day on which this is close to the edge.
+    year = datetime.now(UTC).year + 1
+    deadline = datetime(year, 12, 31, 23, 30, tzinfo=UTC)
     call_id = _make_call(pg_session_factory, external_id="tz-check", deadline=deadline)
     _approve(pg_session_factory, board_id=board_id, call_id=call_id, approved_by=owner_id)
 
@@ -464,7 +473,7 @@ def test_deadline_local_date_matches_web_filters(
 
     got = r.json()["items"][0]["deadline_local_date"]
     assert got == deadline_local_date(deadline)
-    assert got == "2027-01-01"
+    assert got == f"{year + 1}-01-01"
 
 
 def test_every_item_carries_a_qr_path(monkeypatch, pg_url, pg_session_factory, profile_factory):
